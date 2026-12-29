@@ -1,10 +1,10 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#000000">
- <title>SyncPlay &middot; Multi output YouTube Music</title>
+  <title>SyncPlay &middot; Multi output YouTube Music</title>
   <meta name="description" content="Stream YouTube Music tracks simultaneously across Bluetooth buds, wired earphones, and external speakers with live delay alignment.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231DB954'/%3E%3Cpath d='M10 11v10m6-13v16m6-11v6' stroke='%23000000' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -25,7 +25,7 @@
         </span>
         <div>
           <h1 class="heading-6 brand-title">SyncPlay</h1>
-          <p class="caption-5 muted">Local multi output YouTube Music player</p>
+          <p class="caption-5 muted">Multi output YouTube Music player</p>
         </div>
       </div>
 
@@ -71,7 +71,7 @@
           <div id="results-list" class="list-stack">
             <div class="empty-state">
               <p class="title-3">No songs yet</p>
-              <p class="caption-2 muted">Search for a track to start synchronized playback across your speakers and earphones.</p>
+              <p class="caption-2 muted">Search for a track to start playback across your speakers and earphones.</p>
             </div>
           </div>
         </div>
@@ -94,7 +94,6 @@
           </div>
           <div class="header-actions">
             <button id="refresh-btn" type="button" class="btn btn-secondary button-sm">Refresh</button>
-            <button id="resync-btn" type="button" class="btn btn-secondary button-sm">Resync all</button>
             <button id="auto-sync-btn" type="button" class="btn btn-primary button-sm">Auto sync</button>
           </div>
         </div>
@@ -120,7 +119,7 @@
           <div id="devices-list" class="list-stack" data-max-delay="{{ max_delay_ms }}">
             <div class="empty-state">
               <p class="title-3">Loading outputs</p>
-              <p class="caption-2 muted">Scanning local audio endpoints.</p>
+              <p class="caption-2 muted">Scanning audio endpoints.</p>
             </div>
           </div>
         </div>
@@ -185,6 +184,8 @@
     </footer>
   </div>
 
+  <div id="yt-cloud-player" class="sr-only" aria-hidden="true"></div>
+  <script src="https://www.youtube.com/iframe_api" async></script>
   <script src="{{ url_for('static', filename='app.js') }}" defer></script>
 </body>
 </html>
