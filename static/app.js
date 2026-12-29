@@ -1204,7 +1204,58 @@
       delaySlider.max = String(maxDelayMs);
       delaySlider.step = "1";
       delaySlider.value = String(initialDelay);
-      delaySlider.id = `dev-delay-$(dev.index, { card, checkbox, errBox });
+       delaySlider.id = `dev-delay-${dev.index}`;
+      delayTitle.htmlFor = delaySlider.id;
+
+      delayGroup.append(delayHeader, delaySlider);
+      controls.append(volGroup, delayGroup);
+
+      const errBox = document.createElement("p");
+      errBox.className = dev.error ? "device-error caption-5" : "device-error caption-5 is-hidden";
+      errBox.textContent = dev.error ? `Disconnected: ${dev.error}` : "";
+
+      checkbox.addEventListener("change", async () => {
+        showError("");
+        const enabled = checkbox.checked;
+        card.classList.toggle("is-enabled", enabled);
+        try {
+          const snapshot = await apiJson(`/api/devices/${dev.index}/toggle`, {
+            method: "POST",
+            body: JSON.stringify({ enabled }),
+          });
+          applyState(snapshot);
+        } catch (err) {
+          checkbox.checked = !enabled;
+          card.classList.toggle("is-enabled", !enabled);
+          showError(err.message);
+        }
+      });
+
+      volSlider.addEventListener("input", () => {
+        const pct = Number(volSlider.value);
+        volVal.textContent = `${pct}%`;
+        scheduleDeviceUpdate(state.volumeTimers, dev.index, () => {
+          apiJson(`/api/devices/${dev.index}/volume`, {
+            method: "POST",
+            body: JSON.stringify({ volume: pct / 100 }),
+          }).catch((err) => showError(err.message));
+        });
+      });
+
+      delaySlider.addEventListener("input", () => {
+        const ms = Number(delaySlider.value);
+        delayVal.textContent = `${ms} ms`;
+        scheduleDeviceUpdate(state.delayTimers, dev.index, () => {
+          apiJson(`/api/devices/${dev.index}/delay`, {
+            method: "POST",
+            body: JSON.stringify({ delay_ms: ms }),
+          }).catch((err) => showError(err.message));
+        });
+      });
+
+      card.append(head, controls, errBox);
+      frag.appendChild(card);
+      state.deviceEls.set(dev.index, { card, checkbox, errBox });
     });
 
     dom.devicesList.appendChild(frag);
