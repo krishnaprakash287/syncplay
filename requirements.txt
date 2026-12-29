@@ -1,6 +1,6 @@
-ytmusicapi
-yt-dlp
-sounddevice
-numpy
 flask
-imageio-ffmpeg
+ytmusicapi
+yt-dlp; platform_system != "Linux" or platform_machine == "aarch64"
+sounddevice; platform_system == "Windows" or platform_system == "Darwin"
+numpy; platform_system == "Windows" or platform_system == "Darwin"
+imageio-ffmpeg; platform_system == "Windows" or platform_system == "Darwin"
