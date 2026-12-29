@@ -52,6 +52,133 @@
     masterTimer: null,
   };
 
+  const cloud = {
+    enabled: false,
+    player: null,
+    ready: false,
+    pendingVideoId: null,
+    queue: [],
+    index: -1,
+    volume: 85,
+  };
+
+  function initCloudPlayer() {
+    if (cloud.player || !window.YT || !window.YT.Player) {
+      return;
+    }
+    cloud.player = new window.YT.Player("yt-cloud-player", {
+      height: "0",
+      width: "0",
+      playerVars: { autoplay: 1, controls: 0, playsinline: 1 },
+      events: {
+        onReady: () => {
+          cloud.ready = true;
+          cloud.player.setVolume(cloud.volume);
+          if (cloud.pendingVideoId) {
+            cloud.player.loadVideoById(cloud.pendingVideoId);
+            cloud.pendingVideoId = null;
+          }
+        },
+        onStateChange: (ev) => {
+          if (!cloud.enabled) return;
+          if (ev.data === window.YT.PlayerState.ENDED) {
+            cloudPlayIndex(cloud.index + 1);
+          }
+          syncCloudUi();
+        },
+        onError: () => {
+          if (!cloud.enabled) return;
+          showError("This track is blocked from browser embed playback. Skipping to next...");
+          cloudPlayIndex(cloud.index + 1);
+        },
+      },
+    });
+  }
+
+  window.onYouTubeIframeAPIReady = () => {
+    if (cloud.enabled) {
+      initCloudPlayer();
+    }
+  };
+
+  function cloudPlayIndex(idx) {
+    if (idx < 0 || idx >= cloud.queue.length) return;
+    cloud.index = idx;
+    const track = cloud.queue[idx];
+    initCloudPlayer();
+    if (cloud.player && cloud.ready) {
+      cloud.player.loadVideoById(track.video_id);
+      cloud.player.setVolume(cloud.volume);
+    } else {
+      cloud.pendingVideoId = track.video_id;
+    }
+    syncCloudUi();
+  }
+
+  async function cloudPlayTrack(track) {
+    cloud.queue = [track];
+    cloud.index = 0;
+    switchTab("queue");
+    cloudPlayIndex(0);
+    try {
+      const radio = await apiJson(`/api/radio?video_id=${encodeURIComponent(track.video_id)}`);
+      if (cloud.queue[0] && cloud.queue[0].video_id === track.video_id) {
+        cloud.queue = [track, ...(radio.tracks || [])];
+        syncCloudUi();
+      }
+    } catch {
+      // Keep playing single track if radio fails
+    }
+  }
+
+  function syncCloudUi() {
+    if (!cloud.enabled) return;
+    const track = cloud.queue[cloud.index] || null;
+    let pos = 0;
+    let dur = track ? Number(track.duration_seconds) || 0 : 0;
+    let playing = false;
+    if (cloud.player && cloud.ready) {
+      pos = Number(cloud.player.getCurrentTime?.() || 0);
+      const ytDur = Number(cloud.player.getDuration?.() || 0);
+      if (ytDur > 0) dur = ytDur;
+      playing = cloud.player.getPlayerState?.() === window.YT?.PlayerState?.PLAYING;
+    }
+    applyState({
+      status: track
+        ? playing
+          ? `Playing '${track.title}' (Online)`
+          : `Paused '${track.title}'`
+        : "Online player ready",
+      error: "",
+      is_active: Boolean(track),
+      is_playing: playing,
+      current_track: track,
+      current_index: cloud.index,
+      queue: cloud.queue,
+      position: pos,
+      duration: dur,
+      master_volume: cloud.volume / 100,
+      enabled_devices: [0],
+      device_errors: {},
+    });
+  }
+
+  function enableCloudMode() {
+    if (cloud.enabled) return;
+    cloud.enabled = true;
+    initCloudPlayer();
+    if (dom.refreshBtn) dom.refreshBtn.disabled = true;
+    if (dom.resyncBtn) dom.resyncBtn.disabled = true;
+    if (dom.autoSyncBtn) dom.autoSyncBtn.disabled = true;
+    dom.devicesList.replaceChildren(
+      makeEmptyState(
+        "Online Browser Audio",
+        "Playing directly on this device. For simultaneous multi-Bluetooth speaker sync, run SyncPlay locally on a laptop."
+      )
+    );
+    syncCloudUi();
+  }
+
   function fmtTime(seconds) {
     const sec = Math.max(0, Math.floor(Number(seconds) || 0));
     const h = Math.floor(sec / 3600);
@@ -161,6 +288,10 @@
       frag.appendChild(
         buildTrackRow(track, false, async () => {
           showError("");
+          if (cloud.enabled) {
+            await cloudPlayTrack(track);
+            return;
+          }
           try {
             const snapshot = await apiJson("/api/play", {
               method: "POST",
@@ -201,6 +332,10 @@
       frag.appendChild(
         buildTrackRow(track, idx === currentIndex, async () => {
           showError("");
+          if (cloud.enabled) {
+            cloudPlayIndex(idx);
+            return;
+          }
           try {
             const snapshot = await apiJson("/api/queue/play", {
               method: "POST",
@@ -233,6 +368,9 @@
   }
 
   function renderDevices(devices) {
+    if (cloud.enabled) {
+      return;
+    }
     state.deviceEls.clear();
     dom.devicesList.replaceChildren();
 
@@ -414,7 +552,7 @@
     if (!mics.length) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "No mic found";
+      opt.textContent = cloud.enabled ? "Local mode only" : "No mic found";
       dom.micSelect.appendChild(opt);
       return;
     }
@@ -468,286 +606,4 @@
       } else if (item.ok) {
         detail.textContent = `${item.raw_ms} ms raw (SNR ${item.snr})`;
       } else {
-        detail.textContent = item.error || "No sweep detected";
-      }
-      row.append(name, detail);
-      dom.syncReport.appendChild(row);
-    });
-  }
-
-  function applyState(snapshot) {
-    if (!snapshot) {
-      return;
-    }
-
-    if (snapshot.current_track) {
-      dom.nowTitle.textContent = snapshot.current_track.title;
-      dom.nowArtists.textContent = snapshot.current_track.artists;
-    } else {
-      dom.nowTitle.textContent = "No track selected";
-      dom.nowArtists.textContent = "Select a song from search results";
-    }
-
-    const enabledList = snapshot.enabled_devices || [];
-    const enabledCount = enabledList.length;
-    dom.activeOutputsBadge.textContent =
-      enabledCount === 1 ? "1 output" : `${enabledCount} outputs`;
-
-    dom.statusText.textContent = snapshot.status || "Ready";
-    if (snapshot.error) {
-      showError(snapshot.error);
-    }
-
-    const isPlaying = Boolean(snapshot.is_playing);
-    dom.iconPlay.classList.toggle("is-hidden", isPlaying);
-    dom.iconPause.classList.toggle("is-hidden", !isPlaying);
-    dom.toggleBtn.setAttribute("aria-label", isPlaying ? "Pause playback" : "Play playback");
-
-    const dur = Math.max(0, Number(snapshot.duration) || 0);
-    state.duration = dur;
-    dom.seekSlider.max = String(Math.max(1, dur));
-    dom.timeDur.textContent = fmtTime(dur);
-
-    if (!state.isSeeking) {
-      const rawPos = Math.max(0, Number(snapshot.position) || 0);
-      const pos = dur > 0 ? Math.min(rawPos, dur) : rawPos;
-      dom.seekSlider.value = String(pos);
-      dom.timePos.textContent = fmtTime(pos);
-    }
-
-    if (!state.isDraggingMaster && typeof snapshot.master_volume === "number") {
-      const pct = Math.round(snapshot.master_volume * 100);
-      dom.masterVolSlider.value = String(pct);
-      dom.masterVolLabel.textContent = `${pct}%`;
-    }
-
-    renderQueue(snapshot.queue || [], Number(snapshot.current_index ?? -1));
-
-    const enabledSet = new Set(enabledList);
-    const errors = snapshot.device_errors || {};
-    state.deviceEls.forEach((refs, devIdx) => {
-      const enabled = enabledSet.has(devIdx);
-      refs.checkbox.checked = enabled;
-      refs.card.classList.toggle("is-enabled", enabled);
-      const errMsg = errors[String(devIdx)] || "";
-      refs.errBox.textContent = errMsg ? `Disconnected: ${errMsg}` : "";
-      refs.errBox.classList.toggle("is-hidden", !errMsg);
-    });
-  }
-
-  async function loadDevices(forceRefresh = false) {
-    showError("");
-    const showAll = dom.showAllApis.checked;
-    try {
-      if (forceRefresh) {
-        clearTimers(state.delayTimers);
-        clearTimers(state.volumeTimers);
-        dom.refreshBtn.disabled = true;
-        dom.statusText.textContent = "Refreshing devices";
-        const data = await apiJson("/api/devices/refresh", {
-          method: "POST",
-          body: JSON.stringify({ all: showAll }),
-        });
-        renderDevices(data.devices || []);
-        if (Array.isArray(data.microphones)) {
-          renderMicrophones(data.microphones);
-        } else {
-          await loadMicrophones();
-        }
-        applyState(data.state);
-      } else {
-        const data = await apiJson(`/api/devices?all=${showAll ? "1" : "0"}`);
-        renderDevices(data.devices || []);
-      }
-    } catch (err) {
-      showError(err.message);
-    } finally {
-      dom.refreshBtn.disabled = false;
-    }
-  }
-
-  async function pollState() {
-    try {
-      const snapshot = await apiJson("/api/state");
-      applyState(snapshot);
-    } catch {
-      dom.statusText.textContent = "Reconnecting to local audio server";
-    }
-  }
-
-  // Event bindings
-  dom.searchForm.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const query = dom.searchInput.value.trim();
-    if (!query) {
-      showError("Enter a song title, artist, or album to search.");
-      dom.searchInput.focus();
-      return;
-    }
-    showError("");
-    switchTab("results");
-    renderSkeletons(dom.resultsList);
-    dom.searchBtn.disabled = true;
-    dom.statusText.textContent = `Searching for ${query}`;
-    try {
-      const data = await apiJson(`/api/search?q=${encodeURIComponent(query)}`);
-      renderSearchResults(data.tracks || []);
-      dom.statusText.textContent = `Found ${(data.tracks || []).length} songs`;
-    } catch (err) {
-      dom.resultsList.replaceChildren(
-        makeEmptyState("Search unavailable", err.message)
-      );
-      showError(err.message);
-    } finally {
-      dom.searchBtn.disabled = false;
-    }
-  });
-
-  dom.globalErrorDismiss.addEventListener("click", () => showError(""));
-  dom.tabResults.addEventListener("click", () => switchTab("results"));
-  dom.tabQueue.addEventListener("click", () => switchTab("queue"));
-  dom.showAllApis.addEventListener("change", () => loadDevices(false));
-  dom.refreshBtn.addEventListener("click", () => loadDevices(true));
-
-  dom.resyncBtn.addEventListener("click", async () => {
-    try {
-      const snapshot = await apiJson("/api/devices/resync", { method: "POST" });
-      applyState(snapshot);
-    } catch (err) {
-      showError(err.message);
-    }
-  });
-
-  if (dom.autoSyncBtn) {
-    dom.autoSyncBtn.addEventListener("click", async () => {
-      showError("");
-      clearTimers(state.delayTimers);
-      dom.autoSyncBtn.disabled = true;
-      dom.autoSyncBtn.textContent = "Measuring...";
-      if (dom.syncReport) {
-        dom.syncReport.replaceChildren();
-        dom.syncReport.classList.remove("is-hidden", "is-ok", "is-error");
-        dom.syncReport.textContent = "Playing quiet test sweeps on each checked output...";
-      }
-      try {
-        const micVal = dom.micSelect ? dom.micSelect.value : "";
-        const res = await fetch("/api/devices/auto-sync", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            mic_index: micVal !== "" ? Number(micVal) : null,
-          }),
-        });
-        const data = await res.json().catch(() => ({}));
-        renderSyncReport(data, Boolean(data.ok));
-        if (data.state) {
-          applyState(data.state);
-        }
-        if (data.ok) {
-          await loadDevices(false);
-        }
-      } catch (err) {
-        renderSyncReport({ error: err.message, results: [] }, false);
-      } finally {
-        dom.autoSyncBtn.disabled = false;
-        dom.autoSyncBtn.textContent = "Auto sync";
-      }
-    });
-  }
-
-  dom.toggleBtn.addEventListener("click", async () => {
-    try {
-      const snapshot = await apiJson("/api/playback/toggle", { method: "POST" });
-      applyState(snapshot);
-    } catch (err) {
-      showError(err.message);
-    }
-  });
-
-  dom.stopBtn.addEventListener("click", async () => {
-    try {
-      const snapshot = await apiJson("/api/playback/stop", { method: "POST" });
-      applyState(snapshot);
-    } catch (err) {
-      showError(err.message);
-    }
-  });
-
-  dom.prevBtn.addEventListener("click", async () => {
-    try {
-      const snapshot = await apiJson("/api/playback/prev", { method: "POST" });
-      applyState(snapshot);
-    } catch (err) {
-      showError(err.message);
-    }
-  });
-
-  dom.nextBtn.addEventListener("click", async () => {
-    try {
-      const snapshot = await apiJson("/api/playback/next", { method: "POST" });
-      applyState(snapshot);
-    } catch (err) {
-      showError(err.message);
-    }
-  });
-
-  dom.seekSlider.addEventListener("pointerdown", () => {
-    state.isSeeking = true;
-  });
-
-  dom.seekSlider.addEventListener("pointercancel", () => {
-    state.isSeeking = false;
-  });
-
-  dom.seekSlider.addEventListener("input", () => {
-    state.isSeeking = true;
-    dom.timePos.textContent = fmtTime(dom.seekSlider.value);
-  });
-
-  dom.seekSlider.addEventListener("change", async () => {
-    const seconds = Number(dom.seekSlider.value);
-    state.isSeeking = false;
-    try {
-      const snapshot = await apiJson("/api/playback/seek", {
-        method: "POST",
-        body: JSON.stringify({ seconds }),
-      });
-      applyState(snapshot);
-    } catch (err) {
-      showError(err.message);
-    }
-  });
-
-  dom.masterVolSlider.addEventListener("pointerdown", () => {
-    state.isDraggingMaster = true;
-  });
-
-  const endMasterDrag = () => {
-    state.isDraggingMaster = false;
-  };
-  dom.masterVolSlider.addEventListener("pointerup", endMasterDrag);
-  dom.masterVolSlider.addEventListener("pointercancel", endMasterDrag);
-  dom.masterVolSlider.addEventListener("change", endMasterDrag);
-
-  dom.masterVolSlider.addEventListener("input", () => {
-    const pct = Number(dom.masterVolSlider.value);
-    dom.masterVolLabel.textContent = `${pct}%`;
-    if (state.masterTimer) {
-      clearTimeout(state.masterTimer);
-    }
-    state.masterTimer = setTimeout(() => {
-      apiJson("/api/playback/master-volume", {
-        method: "POST",
-        body: JSON.stringify({ volume: pct / 100 }),
-      }).catch((err) => showError(err.message));
-    }, 60);
-  });
-
-  // Boot
-  Promise.all([loadDevices(false), loadMicrophones()]).then(pollState);
-  setInterval(() => {
-    if (!document.hidden) {
-      pollState();
-    }
-  }, 500);
-})();
+        detail.textCo
