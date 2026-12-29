@@ -62,6 +62,173 @@
     volume: 85,
   };
 
+  function getBrowserDeviceName() {
+    const ua = navigator.userAgent || "";
+    const os = /Android/i.test(ua)
+      ? "Android"
+      : /iPhone/i.test(ua)
+        ? "iPhone"
+        : /iPad/i.test(ua)
+          ? "iPad"
+          : /Windows/i.test(ua)
+            ? "Windows"
+            : /Macintosh|Mac OS/i.test(ua)
+              ? "macOS"
+              : /Linux/i.test(ua)
+                ? "Linux"
+                : "Device";
+
+    const browser = /Edg\//i.test(ua)
+      ? "Edge"
+      : /Chrome|CriOS/i.test(ua)
+        ? "Chrome"
+        : /Firefox|FxiOS/i.test(ua)
+          ? "Firefox"
+          : /Safari/i.test(ua)
+            ? "Safari"
+            : "Web Browser";
+
+    return `This Web Browser (${browser} on ${os})`;
+  }
+
+  function updateMediaSession(track, isPlaying) {
+    if (!("mediaSession" in navigator)) return;
+    if (track) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: track.title || "Untitled",
+        artist: track.artists || "Unknown Artist",
+        album: track.album || "SyncPlay",
+      });
+      navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
+    } else {
+      navigator.mediaSession.playbackState = "none";
+    }
+  }
+
+  function bindMediaSessionControls() {
+    if (!("mediaSession" in navigator)) return;
+    const safeHandler = (action, fn) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, fn);
+      } catch {
+        // Unsupported action on this browser
+      }
+    };
+    safeHandler("play", () => {
+      if (cloud.player && cloud.ready) {
+        cloud.player.playVideo();
+        syncCloudUi();
+      }
+    });
+    safeHandler("pause", () => {
+      if (cloud.player && cloud.ready) {
+        cloud.player.pauseVideo();
+        syncCloudUi();
+      }
+    });
+    safeHandler("previoustrack", () => {
+      if (cloud.queue.length) cloudPlayIndex(Math.max(0, cloud.index - 1));
+    });
+    safeHandler("nexttrack", () => {
+      if (cloud.index + 1 < cloud.queue.length) cloudPlayIndex(cloud.index + 1);
+    });
+    safeHandler("seekto", (details) => {
+      if (cloud.player && cloud.ready && typeof details.seekTime === "number") {
+        cloud.player.seekTo(details.seekTime, true);
+        syncCloudUi();
+      }
+    });
+  }
+
+  function renderCurrentBrowserCard() {
+    dom.devicesList.replaceChildren();
+    const card = document.createElement("article");
+    card.className = "device-card is-enabled";
+
+    const head = document.createElement("div");
+    head.className = "device-head";
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "body-4 truncate";
+    nameSpan.textContent = getBrowserDeviceName();
+
+    const badges = document.createElement("div");
+    badges.className = "device-badges";
+
+    const activeBadge = document.createElement("span");
+    activeBadge.className = "badge badge-accent caption-4";
+    activeBadge.textContent = "Listening on";
+
+    const sysBadge = document.createElement("span");
+    sysBadge.className = "badge caption-4";
+    sysBadge.textContent = "System earbuds / speaker";
+
+    badges.append(activeBadge, sysBadge);
+    head.append(nameSpan, badges);
+    card.append(head);
+    dom.devicesList.appendChild(card);
+  }
+
+  async function loadBrowserDevices(askPermission = false) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+      renderCurrentBrowserCard();
+      return;
+    }
+
+    try {
+      if (askPermission && navigator.mediaDevices.getUserMedia) {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach((t) => t.stop());
+      }
+
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const outputs = all.filter((d) => d.kind === "audiooutput");
+      const hasLabels = outputs.some((d) => Boolean(d.label));
+
+      if (!outputs.length || !hasLabels) {
+        renderCurrentBrowserCard();
+        return;
+      }
+
+      dom.devicesList.replaceChildren();
+      const frag = document.createDocumentFragment();
+      outputs.forEach((dev, idx) => {
+        const isDefault = dev.deviceId === "default" || idx === 0;
+        const card = document.createElement("article");
+        card.className = isDefault ? "device-card is-enabled" : "device-card";
+
+        const head = document.createElement("div");
+        head.className = "device-head";
+
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "body-4 truncate";
+        nameSpan.textContent = dev.label || `Audio Output ${idx + 1}`;
+
+        const badges = document.createElement("div");
+        badges.className = "device-badges";
+
+        if (isDefault) {
+          const b = document.createElement("span");
+          b.className = "badge badge-accent caption-4";
+          b.textContent = "Listening on";
+          badges.appendChild(b);
+        }
+
+        const apiBadge = document.createElement("span");
+        apiBadge.className = "badge caption-4";
+        apiBadge.textContent = "Browser";
+        badges.appendChild(apiBadge);
+
+        head.append(nameSpan, badges);
+        card.append(head);
+        frag.appendChild(card);
+      });
+      dom.devicesList.appendChild(frag);
+    } catch {
+      renderCurrentBrowserCard();
+    }
+  }
+
   function initCloudPlayer() {
     if (cloud.player || !window.YT || !window.YT.Player) {
       return;
@@ -161,21 +328,23 @@
       enabled_devices: [0],
       device_errors: {},
     });
+    updateMediaSession(track, playing);
   }
 
   function enableCloudMode() {
     if (cloud.enabled) return;
     cloud.enabled = true;
     initCloudPlayer();
-    if (dom.refreshBtn) dom.refreshBtn.disabled = true;
+    bindMediaSessionControls();
+    if (dom.refreshBtn) dom.refreshBtn.disabled = false;
     if (dom.resyncBtn) dom.resyncBtn.disabled = true;
     if (dom.autoSyncBtn) dom.autoSyncBtn.disabled = true;
-    dom.devicesList.replaceChildren(
-      makeEmptyState(
-        "Online Browser Audio",
-        "Playing directly on this device. For simultaneous multi-Bluetooth speaker sync, run SyncPlay locally on a laptop."
-      )
-    );
+    renderCurrentBrowserCard();
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener("devicechange", () => {
+        if (cloud.enabled) loadBrowserDevices(false);
+      });
+    }
     syncCloudUi();
   }
 
@@ -455,155 +624,4 @@
 
       const volSlider = document.createElement("input");
       volSlider.type = "range";
-      volSlider.className = "range";
-      volSlider.min = "0";
-      volSlider.max = "150";
-      volSlider.step = "1";
-      volSlider.value = String(initialVolPct);
-      volSlider.id = `dev-vol-${dev.index}`;
-      volTitle.htmlFor = volSlider.id;
-
-      volGroup.append(volHeader, volSlider);
-
-      // Per-device delay offset
-      const delayGroup = document.createElement("div");
-      delayGroup.className = "slider-group";
-      const delayHeader = document.createElement("div");
-      delayHeader.className = "slider-header";
-      const delayTitle = document.createElement("label");
-      delayTitle.className = "caption-4 muted";
-      delayTitle.textContent = "Delay offset";
-      const delayVal = document.createElement("span");
-      delayVal.className = "caption-4 mono";
-      const initialDelay = Math.round(Number(dev.delay_ms) || 0);
-      delayVal.textContent = `${initialDelay} ms`;
-      delayHeader.append(delayTitle, delayVal);
-
-      const delaySlider = document.createElement("input");
-      delaySlider.type = "range";
-      delaySlider.className = "range";
-      delaySlider.min = "0";
-      delaySlider.max = String(maxDelayMs);
-      delaySlider.step = "1";
-      delaySlider.value = String(initialDelay);
-      delaySlider.id = `dev-delay-${dev.index}`;
-      delayTitle.htmlFor = delaySlider.id;
-
-      delayGroup.append(delayHeader, delaySlider);
-      controls.append(volGroup, delayGroup);
-
-      const errBox = document.createElement("p");
-      errBox.className = dev.error ? "device-error caption-5" : "device-error caption-5 is-hidden";
-      errBox.textContent = dev.error ? `Disconnected: ${dev.error}` : "";
-
-      checkbox.addEventListener("change", async () => {
-        showError("");
-        const enabled = checkbox.checked;
-        card.classList.toggle("is-enabled", enabled);
-        try {
-          const snapshot = await apiJson(`/api/devices/${dev.index}/toggle`, {
-            method: "POST",
-            body: JSON.stringify({ enabled }),
-          });
-          applyState(snapshot);
-        } catch (err) {
-          checkbox.checked = !enabled;
-          card.classList.toggle("is-enabled", !enabled);
-          showError(err.message);
-        }
-      });
-
-      volSlider.addEventListener("input", () => {
-        const pct = Number(volSlider.value);
-        volVal.textContent = `${pct}%`;
-        scheduleDeviceUpdate(state.volumeTimers, dev.index, () => {
-          apiJson(`/api/devices/${dev.index}/volume`, {
-            method: "POST",
-            body: JSON.stringify({ volume: pct / 100 }),
-          }).catch((err) => showError(err.message));
-        });
-      });
-
-      delaySlider.addEventListener("input", () => {
-        const ms = Number(delaySlider.value);
-        delayVal.textContent = `${ms} ms`;
-        scheduleDeviceUpdate(state.delayTimers, dev.index, () => {
-          apiJson(`/api/devices/${dev.index}/delay`, {
-            method: "POST",
-            body: JSON.stringify({ delay_ms: ms }),
-          }).catch((err) => showError(err.message));
-        });
-      });
-
-      card.append(head, controls, errBox);
-      frag.appendChild(card);
-      state.deviceEls.set(dev.index, { card, checkbox, errBox });
-    });
-
-    dom.devicesList.appendChild(frag);
-  }
-
-  function renderMicrophones(mics) {
-    if (!dom.micSelect) {
-      return;
-    }
-    const prev = dom.micSelect.value;
-    dom.micSelect.replaceChildren();
-    if (!mics.length) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = cloud.enabled ? "Local mode only" : "No mic found";
-      dom.micSelect.appendChild(opt);
-      return;
-    }
-    mics.forEach((mic) => {
-      const opt = document.createElement("option");
-      opt.value = String(mic.index);
-      opt.textContent = mic.is_handsfree ? `${mic.name} (HFP)` : mic.name;
-      dom.micSelect.appendChild(opt);
-    });
-    if (prev && mics.some((m) => String(m.index) === prev)) {
-      dom.micSelect.value = prev;
-    }
-  }
-
-  async function loadMicrophones() {
-    if (!dom.micSelect) {
-      return;
-    }
-    try {
-      const data = await apiJson("/api/microphones");
-      renderMicrophones(data.microphones || []);
-    } catch {
-      renderMicrophones([]);
-    }
-  }
-
-  function renderSyncReport(payload, isOk) {
-    if (!dom.syncReport) {
-      return;
-    }
-    dom.syncReport.replaceChildren();
-    dom.syncReport.classList.remove("is-hidden", "is-ok", "is-error");
-    dom.syncReport.classList.add(isOk ? "is-ok" : "is-error");
-
-    const summary = document.createElement("p");
-    summary.className = "caption-4";
-    summary.textContent = isOk
-      ? "Measured offsets applied and saved"
-      : payload.error || "Auto sync could not complete";
-    dom.syncReport.appendChild(summary);
-
-    (payload.results || []).forEach((item) => {
-      const row = document.createElement("div");
-      row.className = "sync-report-line caption-5 muted";
-      const name = document.createElement("span");
-      name.textContent = item.name;
-      const detail = document.createElement("span");
-      detail.className = "mono";
-      if (item.ok && typeof item.delay_ms === "number") {
-        detail.textContent = `${item.raw_ms} ms raw -> ${item.delay_ms} ms delay`;
-      } else if (item.ok) {
-        detail.textContent = `${item.raw_ms} ms raw (SNR ${item.snr})`;
-      } else {
-        detail.textCo
+      volSlid
