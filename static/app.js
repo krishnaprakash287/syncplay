@@ -75,12 +75,15 @@
     enabled: false,
     player: null,
     ready: false,
+    wantPlaying: false,
     pendingVideoId: null,
     pendingStartSec: 0,
     pendingAutoPlay: true,
     queue: [],
     index: -1,
     volume: 85,
+    keepAliveCtx: null,
+    wakeLock: null,
   };
 
   const room = {
@@ -91,6 +94,10 @@
     guests: new Map(), // host: peerId -> { conn, deviceName }
     peerList: [], // list of { name, role } shown in Output Devices
     delayMs: 0, // guest fine-tune offset (-500..+500 ms)
+    clockOffsetMs: 0, // automatic NTP offset: hostTime - guestTime
+    rttMs: 0,
+    pingSamples: [],
+    clockSyncTimer: null,
     lastSyncMsg: null,
     heartbeatTimer: null,
   };
@@ -290,7 +297,92 @@
     }
   }
 
-  // ---- Website Sync Rooms (PeerJS WebRTC P2P) ----
+  // ---- Background / Recent Apps Keep-Alive ----
+  function startBgKeepAlive() {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx && !cloud.keepAliveCtx) {
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.frequency.value = 1;
+        gain.gain.value = 0.00001;
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        cloud.keepAliveCtx = ctx;
+      } else if (cloud.keepAliveCtx && cloud.keepAliveCtx.state === "suspended") {
+        cloud.keepAliveCtx.resume().catch(() => {});
+      }
+    } catch {
+      // Ignore if browser blocks AudioContext
+    }
+    if ("wakeLock" in navigator && !cloud.wakeLock) {
+      navigator.wakeLock
+        .request("screen")
+        .then((lock) => {
+          cloud.wakeLock = lock;
+          lock.addEventListener("release", () => {
+            cloud.wakeLock = null;
+          });
+        })
+        .catch(() => {});
+    }
+  }
+
+  function stopBgKeepAlive() {
+    if (cloud.wakeLock) {
+      cloud.wakeLock.release().catch(() => {});
+      cloud.wakeLock = null;
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (!cloud.enabled || !cloud.player || !cloud.ready) return;
+    if (cloud.wantPlaying) {
+      startBgKeepAlive();
+      setTimeout(() => {
+        if (!cloud.wantPlaying || !cloud.player || !cloud.ready) return;
+        const st = cloud.player.getPlayerState?.();
+        if (st !== window.YT?.PlayerState?.PLAYING && st !== window.YT?.PlayerState?.BUFFERING) {
+          cloud.player.playVideo();
+        }
+      }, 250);
+    }
+  });
+
+  // ---- Website Sync Rooms (PeerJS WebRTC P2P + Automatic NTP Sync) ----
+  function runAutoClockSync() {
+    if (room.role !== "guest" || !room.hostConn || !room.hostConn.open) return;
+    room.pingSamples = [];
+    for (let i = 0; i < 6; i += 1) {
+      setTimeout(() => {
+        if (room.role === "guest" && room.hostConn && room.hostConn.open) {
+          room.hostConn.send({ type: "ping", t0: Date.now() });
+        }
+      }, i * 120);
+    }
+  }
+
+  function handleClockPong(data) {
+    if (!data || typeof data.t0 !== "number" || typeof data.hostTime !== "number") return;
+    const t3 = Date.now();
+    const rtt = Math.max(0, t3 - data.t0);
+    const offset = data.hostTime - (data.t0 + rtt / 2);
+    room.pingSamples.push({ rtt, offset });
+    if (room.pingSamples.length >= 3) {
+      const best = [...room.pingSamples].sort((a, b) => a.rtt - b.rtt).slice(0, 3);
+      const offsets = best.map((s) => s.offset).sort((a, b) => a - b);
+      room.clockOffsetMs = Math.round(offsets[Math.floor(offsets.length / 2)]);
+      room.rttMs = Math.round(best[0].rtt);
+      if (dom.roomStatusText && room.role === "guest") {
+        dom.roomStatusText.textContent = `Auto-synced to Room ${room.code} (ping ${room.rttMs} ms).`;
+      }
+      if (room.lastSyncMsg) {
+        applyGuestSync(room.lastSyncMsg);
+      }
+    }
+  }
   function updateRoomUi(statusMsg) {
     if (!dom.roomPanel) return;
     const inRoom = Boolean(room.role);
@@ -398,7 +490,10 @@
       return;
     }
 
-    const elapsedSec = msg.isPlaying ? Math.max(0, (Date.now() - Number(msg.sentAt || Date.now())) / 1000) : 0;
+    cloud.wantPlaying = Boolean(msg.isPlaying);
+    if (cloud.wantPlaying) startBgKeepAlive();
+    const estHostNow = Date.now() + room.clockOffsetMs;
+    const elapsedSec = msg.isPlaying ? Math.max(0, (estHostNow - Number(msg.sentAt || estHostNow)) / 1000) : 0;
     const targetSec = Math.max(0, Number(msg.position || 0) + elapsedSec + room.delayMs / 1000);
 
     initCloudPlayer();
@@ -420,7 +515,7 @@
       cloud.player.setVolume(cloud.volume);
     } else {
       const curPos = Number(cloud.player.getCurrentTime?.() || 0);
-      if (Math.abs(curPos - targetSec) > 0.65) {
+      if (Math.abs(curPos - targetSec) > 0.40) {
         cloud.player.seekTo(targetSec, true);
       }
       const ytState = cloud.player.getPlayerState?.();
@@ -456,6 +551,13 @@
       clearInterval(room.heartbeatTimer);
       room.heartbeatTimer = null;
     }
+    if (room.clockSyncTimer) {
+      clearInterval(room.clockSyncTimer);
+      room.clockSyncTimer = null;
+    }
+    room.clockOffsetMs = 0;
+    room.rttMs = 0;
+    room.pingSamples = [];
     if (room.hostConn) {
       try { room.hostConn.close(); } catch {}
       room.hostConn = null;
@@ -478,7 +580,6 @@
     updateRoomUi(message);
     syncCloudUi();
   }
-
   function createSyncRoom() {
     if (typeof window.Peer !== "function") {
       showError("Sync Room library is still loading. Please try again in a second.");
@@ -514,7 +615,14 @@
         broadcastRoomState(conn);
       });
       conn.on("data", (data) => {
-        if (data && data.type === "hello") {
+        if (!data || typeof data !== "object") return;
+        if (data.type === "ping") {
+          if (conn.open) {
+            conn.send({ type: "pong", t0: data.t0, hostTime: Date.now() });
+          }
+          return;
+        }
+        if (data.type === "hello") {
           room.guests.set(conn.peer, {
             conn,
             deviceName: String(data.deviceName || "Connected Device"),
@@ -542,6 +650,7 @@
       leaveRoom("Could not start Sync Room. Try again.");
     });
   }
+
   function joinSyncRoom(rawCode) {
     const code = String(rawCode || "").replace(/\D/g, "").slice(0, 6);
     if (!code) {
@@ -570,12 +679,16 @@
 
       conn.on("open", () => {
         conn.send({ type: "hello", deviceName: getBrowserDeviceName() });
-        updateRoomUi(`Connected to Room ${code}. Audio will sync automatically with the Host.`);
+        updateRoomUi(`Connected to Room ${code}. Auto-syncing clock...`);
+        runAutoClockSync();
+        room.clockSyncTimer = setInterval(runAutoClockSync, 15000);
       });
 
       conn.on("data", (data) => {
         if (!data || typeof data !== "object") return;
-        if (data.type === "sync") {
+        if (data.type === "pong") {
+          handleClockPong(data);
+        } else if (data.type === "sync") {
           applyGuestSync(data);
         } else if (data.type === "peers" && Array.isArray(data.peers)) {
           room.peerList = data.peers;
@@ -664,6 +777,8 @@
   function cloudPlayIndex(idx) {
     if (idx < 0 || idx >= cloud.queue.length) return;
     cloud.index = idx;
+    cloud.wantPlaying = true;
+    startBgKeepAlive();
     const track = cloud.queue[idx];
     initCloudPlayer();
     if (cloud.player && cloud.ready) {
@@ -1089,58 +1204,7 @@
       delaySlider.max = String(maxDelayMs);
       delaySlider.step = "1";
       delaySlider.value = String(initialDelay);
-      delaySlider.id = `dev-delay-${dev.index}`;
-      delayTitle.htmlFor = delaySlider.id;
-
-      delayGroup.append(delayHeader, delaySlider);
-      controls.append(volGroup, delayGroup);
-
-      const errBox = document.createElement("p");
-      errBox.className = dev.error ? "device-error caption-5" : "device-error caption-5 is-hidden";
-      errBox.textContent = dev.error ? `Disconnected: ${dev.error}` : "";
-
-      checkbox.addEventListener("change", async () => {
-        showError("");
-        const enabled = checkbox.checked;
-        card.classList.toggle("is-enabled", enabled);
-        try {
-          const snapshot = await apiJson(`/api/devices/${dev.index}/toggle`, {
-            method: "POST",
-            body: JSON.stringify({ enabled }),
-          });
-          applyState(snapshot);
-        } catch (err) {
-          checkbox.checked = !enabled;
-          card.classList.toggle("is-enabled", !enabled);
-          showError(err.message);
-        }
-      });
-
-      volSlider.addEventListener("input", () => {
-        const pct = Number(volSlider.value);
-        volVal.textContent = `${pct}%`;
-        scheduleDeviceUpdate(state.volumeTimers, dev.index, () => {
-          apiJson(`/api/devices/${dev.index}/volume`, {
-            method: "POST",
-            body: JSON.stringify({ volume: pct / 100 }),
-          }).catch((err) => showError(err.message));
-        });
-      });
-
-      delaySlider.addEventListener("input", () => {
-        const ms = Number(delaySlider.value);
-        delayVal.textContent = `${ms} ms`;
-        scheduleDeviceUpdate(state.delayTimers, dev.index, () => {
-          apiJson(`/api/devices/${dev.index}/delay`, {
-            method: "POST",
-            body: JSON.stringify({ delay_ms: ms }),
-          }).catch((err) => showError(err.message));
-        });
-      });
-
-      card.append(head, controls, errBox);
-      frag.appendChild(card);
-      state.deviceEls.set(dev.index, { card, checkbox, errBox });
+      delaySlider.id = `dev-delay-$(dev.index, { card, checkbox, errBox });
     });
 
     dom.devicesList.appendChild(frag);
@@ -1489,8 +1553,12 @@
       if (!cloud.player || !cloud.ready) return;
       const isPlaying = cloud.player.getPlayerState?.() === window.YT?.PlayerState?.PLAYING;
       if (isPlaying) {
+        cloud.wantPlaying = false;
+        stopBgKeepAlive();
         cloud.player.pauseVideo();
       } else {
+        cloud.wantPlaying = true;
+        startBgKeepAlive();
         cloud.player.playVideo();
       }
       syncCloudUi();
@@ -1508,6 +1576,8 @@
   dom.stopBtn.addEventListener("click", async () => {
     if (cloud.enabled) {
       if (room.role === "guest") return;
+      cloud.wantPlaying = false;
+      stopBgKeepAlive();
       if (cloud.player && cloud.ready) {
         cloud.player.stopVideo();
       }
@@ -1627,7 +1697,7 @@
   // Boot
   Promise.all([loadDevices(false), loadMicrophones()]).then(pollState);
   setInterval(() => {
-    if (!document.hidden) {
+    if (cloud.enabled || !document.hidden) {
       pollState();
     }
   }, 500);
