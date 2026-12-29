@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#000000">
+  <meta name="theme-color" content="#0d1117">
   <title>SyncPlay &middot; Multi output YouTube Music</title>
-  <meta name="description" content="Stream YouTube Music tracks simultaneously across Bluetooth buds, wired earphones, and external speakers with live delay alignment.">
+  <meta name="description" content="Stream YouTube Music tracks simultaneously across Bluetooth buds, wired earphones, and synced devices.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231DB954'/%3E%3Cpath d='M10 11v10m6-13v16m6-11v6' stroke='%23000000' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=3">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=6">
 </head>
 <body>
   <a href="#main-content" class="skip-link">Skip to content</a>
@@ -25,7 +25,7 @@
         </span>
         <div>
           <h1 class="heading-6 brand-title">SyncPlay</h1>
-          <p class="caption-5 muted">Multi output YouTube Music player</p>
+          <p class="caption-5 muted">Multi output &amp; synced YouTube Music player</p>
         </div>
       </div>
 
@@ -71,7 +71,7 @@
           <div id="results-list" class="list-stack">
             <div class="empty-state">
               <p class="title-3">No songs yet</p>
-              <p class="caption-2 muted">Search for a track to start playback across your speakers and earphones.</p>
+              <p class="caption-2 muted">Search for a track to start synchronized playback across your speakers, earphones, or Sync Room devices.</p>
             </div>
           </div>
         </div>
@@ -90,7 +90,7 @@
         <div class="panel-header devices-header">
           <div>
             <h2 class="title-2">Output devices</h2>
-            <p class="caption-5 muted">Check multiple devices to play together</p>
+            <p id="devices-subtitle" class="caption-5 muted">Check multiple devices to play together</p>
           </div>
           <div class="header-actions">
             <button id="refresh-btn" type="button" class="btn btn-secondary button-sm">Refresh</button>
@@ -98,7 +98,55 @@
           </div>
         </div>
 
-        <div class="device-toolbar">
+        <!-- Online Sync Room Panel (shown automatically in Online/Vercel mode) -->
+        <div id="room-panel" class="device-toolbar is-hidden">
+          <div id="room-idle-controls" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <button id="create-room-btn" type="button" class="btn btn-primary button-sm">Create Sync Room</button>
+            <input
+              id="room-code-input"
+              type="text"
+              inputmode="numeric"
+              maxlength="6"
+              placeholder="Room code"
+              class="search-input caption-4 mono"
+              style="width:110px;padding:6px 10px;height:34px;"
+              aria-label="Enter room code"
+            >
+            <button id="join-room-btn" type="button" class="btn btn-secondary button-sm">Join Room</button>
+          </div>
+
+          <div id="room-active-controls" class="is-hidden" style="display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <span id="room-badge" class="badge badge-accent caption-4 mono">Room ----</span>
+                <span id="room-role-badge" class="badge caption-4">Host</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <button id="copy-room-btn" type="button" class="btn btn-secondary button-sm">Copy Invite Link</button>
+                <button id="leave-room-btn" type="button" class="btn btn-ghost button-sm">Leave</button>
+              </div>
+            </div>
+
+            <button id="guest-unmute-btn" type="button" class="btn btn-primary button-sm is-hidden">
+              Tap to Start Synced Audio
+            </button>
+
+            <div id="guest-delay-wrap" class="slider-group is-hidden">
+              <div class="slider-header">
+                <label for="guest-delay-slider" class="caption-4 muted">Sync delay adjust</label>
+                <span id="guest-delay-val" class="caption-4 mono">0 ms</span>
+              </div>
+              <input id="guest-delay-slider" type="range" class="range" min="-500" max="500" step="25" value="0">
+            </div>
+          </div>
+
+          <p id="room-status-text" class="caption-5 muted" style="margin-top:6px;">
+            Create a room on Phone 1 (earbuds) and join on Phone 2 (earphones) to play together in sync.
+          </p>
+        </div>
+
+        <!-- Local PC Audio Toolbar (hidden automatically in Online/Vercel mode) -->
+        <div id="local-device-toolbar" class="device-toolbar">
           <div class="toolbar-row">
             <label class="toggle-line caption-4 muted">
               <input id="show-all-apis" type="checkbox">
@@ -184,8 +232,11 @@
     </footer>
   </div>
 
-  <div id="yt-cloud-player" class="sr-only" aria-hidden="true"></div>
-  <script src="https://www.youtube.com/iframe_api" async></script>
-  <script src="{{ url_for('static', filename='app.js') }}?v=3" defer></script>
+  <!-- Hidden YouTube IFrame container for Online mode -->
+  <div id="yt-cloud-player" style="position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;bottom:0;left:0;"></div>
+
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://www.youtube.com/iframe_api"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=6"></script>
 </body>
 </html>
