@@ -623,5 +623,515 @@
       volHeader.append(volTitle, volVal);
 
       const volSlider = document.createElement("input");
-      volSlider.type = "range";
-      volSlid
+            volSlider.className = "range";
+      volSlider.min = "0";
+      volSlider.max = "150";
+      volSlider.step = "1";
+      volSlider.value = String(initialVolPct);
+      volSlider.id = `dev-vol-${dev.index}`;
+      volTitle.htmlFor = volSlider.id;
+
+      volGroup.append(volHeader, volSlider);
+
+      // Per-device delay offset
+      const delayGroup = document.createElement("div");
+      delayGroup.className = "slider-group";
+      const delayHeader = document.createElement("div");
+      delayHeader.className = "slider-header";
+      const delayTitle = document.createElement("label");
+      delayTitle.className = "caption-4 muted";
+      delayTitle.textContent = "Delay offset";
+      const delayVal = document.createElement("span");
+      delayVal.className = "caption-4 mono";
+      const initialDelay = Math.round(Number(dev.delay_ms) || 0);
+      delayVal.textContent = `${initialDelay} ms`;
+      delayHeader.append(delayTitle, delayVal);
+
+      const delaySlider = document.createElement("input");
+      delaySlider.type = "range";
+      delaySlider.className = "range";
+      delaySlider.min = "0";
+      delaySlider.max = String(maxDelayMs);
+      delaySlider.step = "1";
+      delaySlider.value = String(initialDelay);
+      delaySlider.id = `dev-delay-${dev.index}`;
+      delayTitle.htmlFor = delaySlider.id;
+
+      delayGroup.append(delayHeader, delaySlider);
+      controls.append(volGroup, delayGroup);
+
+      const errBox = document.createElement("p");
+      errBox.className = dev.error ? "device-error caption-5" : "device-error caption-5 is-hidden";
+      errBox.textContent = dev.error ? `Disconnected: ${dev.error}` : "";
+
+      checkbox.addEventListener("change", async () => {
+        showError("");
+        const enabled = checkbox.checked;
+        card.classList.toggle("is-enabled", enabled);
+        try {
+          const snapshot = await apiJson(`/api/devices/${dev.index}/toggle`, {
+            method: "POST",
+            body: JSON.stringify({ enabled }),
+          });
+          applyState(snapshot);
+        } catch (err) {
+          checkbox.checked = !enabled;
+          card.classList.toggle("is-enabled", !enabled);
+          showError(err.message);
+        }
+      });
+
+      volSlider.addEventListener("input", () => {
+        const pct = Number(volSlider.value);
+        volVal.textContent = `${pct}%`;
+        scheduleDeviceUpdate(state.volumeTimers, dev.index, () => {
+          apiJson(`/api/devices/${dev.index}/volume`, {
+            method: "POST",
+            body: JSON.stringify({ volume: pct / 100 }),
+          }).catch((err) => showError(err.message));
+        });
+      });
+
+      delaySlider.addEventListener("input", () => {
+        const ms = Number(delaySlider.value);
+        delayVal.textContent = `${ms} ms`;
+        scheduleDeviceUpdate(state.delayTimers, dev.index, () => {
+          apiJson(`/api/devices/${dev.index}/delay`, {
+            method: "POST",
+            body: JSON.stringify({ delay_ms: ms }),
+          }).catch((err) => showError(err.message));
+        });
+      });
+
+      card.append(head, controls, errBox);
+      frag.appendChild(card);
+      state.deviceEls.set(dev.index, { card, checkbox, errBox });
+    });
+
+    dom.devicesList.appendChild(frag);
+  }
+
+  function renderMicrophones(mics) {
+    if (!dom.micSelect) {
+      return;
+    }
+    const prev = dom.micSelect.value;
+    dom.micSelect.replaceChildren();
+    if (!mics.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = cloud.enabled ? "Local mode only" : "No mic found";
+      dom.micSelect.appendChild(opt);
+      return;
+    }
+    mics.forEach((mic) => {
+      const opt = document.createElement("option");
+      opt.value = String(mic.index);
+      opt.textContent = mic.is_handsfree ? `${mic.name} (HFP)` : mic.name;
+      dom.micSelect.appendChild(opt);
+    });
+    if (prev && mics.some((m) => String(m.index) === prev)) {
+      dom.micSelect.value = prev;
+    }
+  }
+
+  async function loadMicrophones() {
+    if (!dom.micSelect) {
+      return;
+    }
+    try {
+      const data = await apiJson("/api/microphones");
+      renderMicrophones(data.microphones || []);
+    } catch {
+      renderMicrophones([]);
+    }
+  }
+
+  function renderSyncReport(payload, isOk) {
+    if (!dom.syncReport) {
+      return;
+    }
+    dom.syncReport.replaceChildren();
+    dom.syncReport.classList.remove("is-hidden", "is-ok", "is-error");
+    dom.syncReport.classList.add(isOk ? "is-ok" : "is-error");
+
+    const summary = document.createElement("p");
+    summary.className = "caption-4";
+    summary.textContent = isOk
+      ? "Measured offsets applied and saved"
+      : payload.error || "Auto sync could not complete";
+    dom.syncReport.appendChild(summary);
+
+    (payload.results || []).forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "sync-report-line caption-5 muted";
+      const name = document.createElement("span");
+      name.textContent = item.name;
+      const detail = document.createElement("span");
+      detail.className = "mono";
+      if (item.ok && typeof item.delay_ms === "number") {
+        detail.textContent = `${item.raw_ms} ms raw -> ${item.delay_ms} ms delay`;
+      } else if (item.ok) {
+        detail.textContent = `${item.raw_ms} ms raw (SNR ${item.snr})`;
+      } else {
+        detail.textContent = item.error || "No sweep detected";
+      }
+      row.append(name, detail);
+      dom.syncReport.appendChild(row);
+    });
+  }
+
+  function applyState(snapshot) {
+    if (!snapshot) {
+      return;
+    }
+
+    if (snapshot.current_track) {
+      dom.nowTitle.textContent = snapshot.current_track.title;
+      dom.nowArtists.textContent = snapshot.current_track.artists;
+    } else {
+      dom.nowTitle.textContent = "No track selected";
+      dom.nowArtists.textContent = "Select a song from search results";
+    }
+
+    const enabledList = snapshot.enabled_devices || [];
+    const enabledCount = enabledList.length;
+    dom.activeOutputsBadge.textContent = cloud.enabled
+      ? "Online audio"
+      : enabledCount === 1
+        ? "1 output"
+        : `${enabledCount} outputs`;
+
+    dom.statusText.textContent = snapshot.status || "Ready";
+    if (snapshot.error) {
+      showError(snapshot.error);
+    }
+
+    const isPlaying = Boolean(snapshot.is_playing);
+    dom.iconPlay.classList.toggle("is-hidden", isPlaying);
+    dom.iconPause.classList.toggle("is-hidden", !isPlaying);
+    dom.toggleBtn.setAttribute("aria-label", isPlaying ? "Pause playback" : "Play playback");
+
+    const dur = Math.max(0, Number(snapshot.duration) || 0);
+    state.duration = dur;
+    dom.seekSlider.max = String(Math.max(1, dur));
+    dom.timeDur.textContent = fmtTime(dur);
+
+    if (!state.isSeeking) {
+      const rawPos = Math.max(0, Number(snapshot.position) || 0);
+      const pos = dur > 0 ? Math.min(rawPos, dur) : rawPos;
+      dom.seekSlider.value = String(pos);
+      dom.timePos.textContent = fmtTime(pos);
+    }
+
+    if (!state.isDraggingMaster && typeof snapshot.master_volume === "number") {
+      const pct = Math.round(snapshot.master_volume * 100);
+      dom.masterVolSlider.value = String(pct);
+      dom.masterVolLabel.textContent = `${pct}%`;
+    }
+
+    renderQueue(snapshot.queue || [], Number(snapshot.current_index ?? -1));
+
+    const enabledSet = new Set(enabledList);
+    const errors = snapshot.device_errors || {};
+    state.deviceEls.forEach((refs, devIdx) => {
+      const enabled = enabledSet.has(devIdx);
+      refs.checkbox.checked = enabled;
+      refs.card.classList.toggle("is-enabled", enabled);
+      const errMsg = errors[String(devIdx)] || "";
+      refs.errBox.textContent = errMsg ? `Disconnected: ${errMsg}` : "";
+      refs.errBox.classList.toggle("is-hidden", !errMsg);
+    });
+  }
+
+  async function loadDevices(forceRefresh = false) {
+    if (cloud.enabled) {
+      return;
+    }
+    showError("");
+    const showAll = dom.showAllApis.checked;
+    try {
+      if (forceRefresh) {
+        clearTimers(state.delayTimers);
+        clearTimers(state.volumeTimers);
+        dom.refreshBtn.disabled = true;
+        dom.statusText.textContent = "Refreshing devices";
+        const data = await apiJson("/api/devices/refresh", {
+          method: "POST",
+          body: JSON.stringify({ all: showAll }),
+        });
+        renderDevices(data.devices || []);
+        if (Array.isArray(data.microphones)) {
+          renderMicrophones(data.microphones);
+        } else {
+          await loadMicrophones();
+        }
+        applyState(data.state);
+      } else {
+        const data = await apiJson(`/api/devices?all=${showAll ? "1" : "0"}`);
+        if (data.mode === "cloud") {
+          enableCloudMode();
+          return;
+        }
+        renderDevices(data.devices || []);
+      }
+    } catch (err) {
+      showError(err.message);
+    } finally {
+      if (!cloud.enabled) {
+        dom.refreshBtn.disabled = false;
+      }
+    }
+  }
+
+  async function pollState() {
+    if (cloud.enabled) {
+      syncCloudUi();
+      return;
+    }
+    try {
+      const snapshot = await apiJson("/api/state");
+      if (snapshot.mode === "cloud") {
+        enableCloudMode();
+        return;
+      }
+      applyState(snapshot);
+    } catch {
+      dom.statusText.textContent = "Reconnecting to local audio server";
+    }
+  }
+
+  // Event bindings
+  dom.searchForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const query = dom.searchInput.value.trim();
+    if (!query) {
+      showError("Enter a song title, artist, or album to search.");
+      dom.searchInput.focus();
+      return;
+    }
+    showError("");
+    switchTab("results");
+    renderSkeletons(dom.resultsList);
+    dom.searchBtn.disabled = true;
+    dom.statusText.textContent = `Searching for ${query}`;
+    try {
+      const data = await apiJson(`/api/search?q=${encodeURIComponent(query)}`);
+      renderSearchResults(data.tracks || []);
+      dom.statusText.textContent = `Found ${(data.tracks || []).length} songs`;
+    } catch (err) {
+      dom.resultsList.replaceChildren(
+        makeEmptyState("Search unavailable", err.message)
+      );
+      showError(err.message);
+    } finally {
+      dom.searchBtn.disabled = false;
+    }
+  });
+
+  dom.globalErrorDismiss.addEventListener("click", () => showError(""));
+  dom.tabResults.addEventListener("click", () => switchTab("results"));
+  dom.tabQueue.addEventListener("click", () => switchTab("queue"));
+  dom.showAllApis.addEventListener("change", () => loadDevices(false));
+
+  if (dom.refreshBtn) {
+    dom.refreshBtn.addEventListener("click", () => {
+      if (cloud.enabled) {
+        loadBrowserDevices(true);
+      } else {
+        loadDevices(true);
+      }
+    });
+  }
+
+  if (dom.resyncBtn) {
+    dom.resyncBtn.addEventListener("click", async () => {
+      if (cloud.enabled) return;
+      try {
+        const snapshot = await apiJson("/api/devices/resync", { method: "POST" });
+        applyState(snapshot);
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+  }
+
+  if (dom.autoSyncBtn) {
+    dom.autoSyncBtn.addEventListener("click", async () => {
+      if (cloud.enabled) return;
+      showError("");
+      clearTimers(state.delayTimers);
+      dom.autoSyncBtn.disabled = true;
+      dom.autoSyncBtn.textContent = "Measuring...";
+      if (dom.syncReport) {
+        dom.syncReport.replaceChildren();
+        dom.syncReport.classList.remove("is-hidden", "is-ok", "is-error");
+        dom.syncReport.textContent = "Playing quiet test sweeps on each checked output...";
+      }
+      try {
+        const micVal = dom.micSelect ? dom.micSelect.value : "";
+        const res = await fetch("/api/devices/auto-sync", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mic_index: micVal !== "" ? Number(micVal) : null,
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        renderSyncReport(data, Boolean(data.ok));
+        if (data.state) {
+          applyState(data.state);
+        }
+        if (data.ok) {
+          await loadDevices(false);
+        }
+      } catch (err) {
+        renderSyncReport({ error: err.message, results: [] }, false);
+      } finally {
+        dom.autoSyncBtn.disabled = false;
+        dom.autoSyncBtn.textContent = "Auto sync";
+      }
+    });
+  }
+
+  dom.toggleBtn.addEventListener("click", async () => {
+    if (cloud.enabled) {
+      if (!cloud.player || !cloud.ready) return;
+      const isPlaying = cloud.player.getPlayerState?.() === window.YT?.PlayerState?.PLAYING;
+      if (isPlaying) {
+        cloud.player.pauseVideo();
+      } else {
+        cloud.player.playVideo();
+      }
+      syncCloudUi();
+      return;
+    }
+    try {
+      const snapshot = await apiJson("/api/playback/toggle", { method: "POST" });
+      applyState(snapshot);
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  dom.stopBtn.addEventListener("click", async () => {
+    if (cloud.enabled) {
+      if (cloud.player && cloud.ready) {
+        cloud.player.stopVideo();
+      }
+      cloud.index = -1;
+      syncCloudUi();
+      return;
+    }
+    try {
+      const snapshot = await apiJson("/api/playback/stop", { method: "POST" });
+      applyState(snapshot);
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  dom.prevBtn.addEventListener("click", async () => {
+    if (cloud.enabled) {
+      if (cloud.queue.length) {
+        cloudPlayIndex(Math.max(0, cloud.index - 1));
+      }
+      return;
+    }
+    try {
+      const snapshot = await apiJson("/api/playback/prev", { method: "POST" });
+      applyState(snapshot);
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  dom.nextBtn.addEventListener("click", async () => {
+    if (cloud.enabled) {
+      if (cloud.index + 1 < cloud.queue.length) {
+        cloudPlayIndex(cloud.index + 1);
+      }
+      return;
+    }
+    try {
+      const snapshot = await apiJson("/api/playback/next", { method: "POST" });
+      applyState(snapshot);
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  dom.seekSlider.addEventListener("pointerdown", () => {
+    state.isSeeking = true;
+  });
+
+  dom.seekSlider.addEventListener("pointercancel", () => {
+    state.isSeeking = false;
+  });
+
+  dom.seekSlider.addEventListener("input", () => {
+    state.isSeeking = true;
+    dom.timePos.textContent = fmtTime(dom.seekSlider.value);
+  });
+
+  dom.seekSlider.addEventListener("change", async () => {
+    const seconds = Number(dom.seekSlider.value);
+    state.isSeeking = false;
+    if (cloud.enabled) {
+      if (cloud.player && cloud.ready) {
+        cloud.player.seekTo(seconds, true);
+      }
+      syncCloudUi();
+      return;
+    }
+    try {
+      const snapshot = await apiJson("/api/playback/seek", {
+        method: "POST",
+        body: JSON.stringify({ seconds }),
+      });
+      applyState(snapshot);
+    } catch (err) {
+      showError(err.message);
+    }
+  });
+
+  dom.masterVolSlider.addEventListener("pointerdown", () => {
+    state.isDraggingMaster = true;
+  });
+
+  const endMasterDrag = () => {
+    state.isDraggingMaster = false;
+  };
+  dom.masterVolSlider.addEventListener("pointerup", endMasterDrag);
+  dom.masterVolSlider.addEventListener("pointercancel", endMasterDrag);
+  dom.masterVolSlider.addEventListener("change", endMasterDrag);
+
+  dom.masterVolSlider.addEventListener("input", () => {
+    const pct = Number(dom.masterVolSlider.value);
+    dom.masterVolLabel.textContent = `${pct}%`;
+    if (cloud.enabled) {
+      cloud.volume = Math.min(100, Math.max(0, pct));
+      if (cloud.player && cloud.ready) {
+        cloud.player.setVolume(cloud.volume);
+      }
+      return;
+    }
+    if (state.masterTimer) {
+      clearTimeout(state.masterTimer);
+    }
+    state.masterTimer = setTimeout(() => {
+      apiJson("/api/playback/master-volume", {
+        method: "POST",
+        body: JSON.stringify({ volume: pct / 100 }),
+      }).catch((err) => showError(err.message));
+    }, 60);
+  });
+
+  // Boot
+  Promise.all([loadDevices(false), loadMicrophones()]).then(pollState);
+  setInterval(() => {
+    if (!document.hidden) {
+      pollState();
+    }
+  }, 500);
+})();
