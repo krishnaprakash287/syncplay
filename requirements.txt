@@ -1,0 +1,6 @@
+ytmusicapi
+yt-dlp
+sounddevice
+numpy
+flask
+imageio-ffmpeg
