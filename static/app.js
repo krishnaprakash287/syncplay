@@ -921,7 +921,8 @@
       enabled_devices: [0],
       device_errors: {},
     });
-    updateMediaSession(track, playing);
+   updateMediaSession(track, playing, pos, dur);
+
   }
 
   function enableCloudMode() {
