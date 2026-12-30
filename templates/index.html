@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0d1117">
-  <title>SyncPlay &middot; Multi output YouTube Music</title>
-  <meta name="description" content="Stream YouTube Music tracks simultaneously across Bluetooth buds, wired earphones, and synced devices.">
+  <title>SyncPlay &middot; Multi output synced music</title>
+  <meta name="description" content="Stream music simultaneously across Bluetooth buds, wired earphones, and synced devices.">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231DB954'/%3E%3Cpath d='M10 11v10m6-13v16m6-11v6' stroke='%23000000' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=6">
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}?v=8">
 </head>
 <body>
   <a href="#main-content" class="skip-link">Skip to content</a>
@@ -25,7 +25,7 @@
         </span>
         <div>
           <h1 class="heading-6 brand-title">SyncPlay</h1>
-          <p class="caption-5 muted">Multi output &amp; synced YouTube Music player</p>
+          <p class="caption-5 muted">Multi output &amp; synced music player</p>
         </div>
       </div>
 
@@ -80,7 +80,7 @@
           <div id="queue-list" class="list-stack">
             <div class="empty-state">
               <p class="title-3">Queue is empty</p>
-              <p class="caption-2 muted">Play a search result to load the track and its YouTube Music radio queue.</p>
+              <p class="caption-2 muted">Play a search result to load the track and its radio queue.</p>
             </div>
           </div>
         </div>
@@ -136,7 +136,7 @@
                 <label for="guest-delay-slider" class="caption-4 muted">Sync delay adjust</label>
                 <span id="guest-delay-val" class="caption-4 mono">0 ms</span>
               </div>
-              <input id="guest-delay-slider" type="range" class="range" min="-500" max="500" step="25" value="0">
+              <input id="guest-delay-slider" type="range" class="range" min="-500" max="500" step="10" value="0">
             </div>
           </div>
 
@@ -232,11 +232,10 @@
     </footer>
   </div>
 
-  <!-- Hidden YouTube IFrame container for Online mode -->
-  <div id="yt-cloud-player" style="position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;bottom:0;left:0;"></div>
+  <!-- Native HTML5 Audio Player for Online mode (enables Android background play & media notification) -->
+  <audio id="cloud-audio-player" preload="auto" playsinline></audio>
 
   <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
-  <script src="https://www.youtube.com/iframe_api"></script>
-  <script src="{{ url_for('static', filename='app.js') }}?v=7"></script>
+  <script src="{{ url_for('static', filename='app.js') }}?v=8"></script>
 </body>
 </html>
