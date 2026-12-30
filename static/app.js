@@ -131,19 +131,84 @@
     return `${browser} on ${os}`;
   }
 
-  function updateMediaSession(track, isPlaying) {
+    function updateMediaSession(track, isPlaying, pos = 0, dur = 0) {
     if (!("mediaSession" in navigator)) return;
     if (track) {
+      const thumb = track.video_id
+        ? `https://i.ytimg.com/vi/${track.video_id}/hqdefault.jpg`
+        : "";
       navigator.mediaSession.metadata = new MediaMetadata({
         title: track.title || "Untitled",
         artist: track.artists || "Unknown Artist",
         album: track.album || "SyncPlay",
+        artwork: thumb
+          ? [
+              { src: thumb, sizes: "480x360", type: "image/jpeg" },
+            ]
+          : [],
       });
       navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
+      if (navigator.mediaSession.setPositionState && dur > 0) {
+        try {
+          navigator.mediaSession.setPositionState({
+            duration: dur,
+            playbackRate: 1,
+            position: Math.min(Math.max(0, pos), dur),
+          });
+        } catch {
+          // Ignore invalid position state
+        }
+      }
     } else {
       navigator.mediaSession.playbackState = "none";
     }
   }
+
+  function bindMediaSessionControls() {
+    if (!("mediaSession" in navigator)) return;
+    const safeHandler = (action, fn) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, fn);
+      } catch {
+        // Unsupported action on this browser
+      }
+    };
+    safeHandler("play", () => {
+      if (cloud.player && cloud.ready) {
+        cloud.wantPlaying = true;
+        startBgKeepAlive();
+        cloud.player.playVideo();
+        syncCloudUi();
+        broadcastRoomState();
+      }
+    });
+    safeHandler("pause", () => {
+      if (cloud.player && cloud.ready) {
+        cloud.wantPlaying = false;
+        stopBgKeepAlive();
+        cloud.player.pauseVideo();
+        syncCloudUi();
+        broadcastRoomState();
+      }
+    });
+    safeHandler("previoustrack", () => {
+      if (room.role === "guest") return;
+      if (cloud.queue.length) cloudPlayIndex(Math.max(0, cloud.index - 1));
+    });
+    safeHandler("nexttrack", () => {
+      if (room.role === "guest") return;
+      if (cloud.index + 1 < cloud.queue.length) cloudPlayIndex(cloud.index + 1);
+    });
+    safeHandler("seekto", (details) => {
+      if (room.role === "guest") return;
+      if (cloud.player && cloud.ready && typeof details.seekTime === "number") {
+        cloud.player.seekTo(details.seekTime, true);
+        syncCloudUi();
+        broadcastRoomState();
+      }
+    });
+  }
+
 
   function bindMediaSessionControls() {
     if (!("mediaSession" in navigator)) return;
