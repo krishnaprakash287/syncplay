@@ -774,6 +774,32 @@ body {
 /* =========================================================
    Phone & Touch Device Enhancements
    ========================================================= */
+html,
+body,
+.app-shell {
+  width: 100%;
+  max-width: 100vw;
+  overflow-x: clip;
+}
+
+.workspace,
+.panel,
+.player-dock,
+.track-row,
+.track-meta,
+.track-summary,
+.transport-center,
+.status-line {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.status-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .header-actions {
   flex-wrap: wrap;
 }
@@ -782,19 +808,24 @@ body {
   touch-action: none;
 }
 
-@media (pointer: coarse), (max-width: 768px) {
+@media (pointer: coarse), (max-width: 900px) {
   .app-shell {
-    padding: 8px;
-    padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    padding: 8px 8px calc(175px + env(safe-area-inset-bottom, 0px));
     gap: 10px;
   }
 
   .topbar {
     padding: 10px 12px;
     gap: 10px;
+    border-radius: 14px;
   }
 
-  /* 16px prevents automatic zoom on iOS Safari when tapping inputs */
+  .search-form {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+
+  /* 16px prevents automatic zoom on mobile when tapping inputs */
   .search-input,
   .mic-select {
     font-size: 16px;
@@ -817,6 +848,17 @@ body {
     height: 46px;
   }
 
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .panel {
+    max-height: none;
+    padding: 10px;
+    border-radius: 14px;
+  }
+
   .track-row {
     min-height: 54px;
     padding: 10px 12px;
@@ -835,13 +877,13 @@ body {
   }
 
   .range::-webkit-slider-thumb {
-    width: 22px;
-    height: 22px;
+    width: 20px;
+    height: 20px;
   }
 
   .range::-moz-range-thumb {
-    width: 22px;
-    height: 22px;
+    width: 20px;
+    height: 20px;
   }
 
   .header-actions {
@@ -868,17 +910,31 @@ body {
   }
 
   .scroll-area {
-    max-height: 48vh;
+    max-height: 42vh;
+    min-height: 110px;
   }
 
-  /* Keep playback controls pinned at the bottom of the phone screen */
+  /* Fixed Spotify-style bottom player bar on phones */
   .player-dock {
-    position: sticky;
-    bottom: max(8px, env(safe-area-inset-bottom, 8px));
-    z-index: 20;
-    padding: 10px 12px;
-    gap: 10px;
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.65);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    grid-template-columns: minmax(0, 1fr);
+    border-radius: 16px 16px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+    gap: 8px;
+    box-shadow: 0 -8px 28px rgba(0, 0, 0, 0.72);
+  }
+
+  /* Phones use hardware volume buttons — keep bottom bar sleek */
+  .master-volume,
+  .status-line {
+    display: none;
   }
 }
 
