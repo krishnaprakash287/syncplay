@@ -148,9 +148,20 @@ def normalize_direct_song(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     more = item.get("more_info") if isinstance(item.get("more_info"), dict) else {}
     song_id = clean_text(item.get("id") or item.get("songid"))
     title = clean_text(item.get("title") or item.get("song"))
-    enc_url = str(more.get("encrypted_media_url") or item.get("encrypted_media_url") or "").strip()
+    enc_url = str(
+        more.get("encrypted_media_url")
+        or item.get("encrypted_media_url")
+        or more.get("media_url")
+        or item.get("media_url")
+        or ""
+    ).strip()
     is_320 = str(more.get("320kbps") or item.get("320kbps") or "").lower() == "true"
-    stream_url, fallback_url = decrypt_media_urls(enc_url, is_320=is_320) if enc_url else ("", "")
+
+    if enc_url.startswith("http"):
+        stream_url = force_https(enc_url)
+        fallback_url = stream_url
+    else:
+        stream_url, fallback_url = decrypt_media_urls(enc_url, is_320=is_320) if enc_url else ("", "")
 
     if not song_id or not title or not stream_url:
         return None
@@ -165,11 +176,13 @@ def normalize_direct_song(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             more.get("primary_artists")
             or item.get("primary_artists")
             or more.get("singers")
+            or item.get("singers")
             or item.get("subtitle")
         )
         or "Unknown Artist"
     )
-    thumb = force_https(str(item.get("image") or more.get("image") or "")).replace("150x150", "500x500")
+    thumb = force_https(str(item.get("image") or more.get("image") or ""))
+    thumb = re.sub(r"-(?:50x50|150x150)\.", "-500x500.", thumb)
 
     return {
         "video_id": song_id,
@@ -185,16 +198,17 @@ def normalize_direct_song(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
-def saavn_direct_get(params: Dict[str, Any]) -> Any:
+def saavn_direct_get(params: Dict[str, Any], v4: bool = False) -> Any:
+    base_params: Dict[str, Any] = {
+        "_format": "json",
+        "_marker": "0",
+    }
+    if v4:
+        base_params["ctx"] = "web6dot0"
+        base_params["api_version"] = "4"
     r = requests.get(
         SAAVN_DIRECT_URL,
-        params={
-            "_format": "json",
-            "_marker": "0",
-            "ctx": "web6dot0",
-            "api_version": "4",
-            **params,
-        },
+        params={**base_params, **params},
         headers={**HEADERS, "Referer": "https://www.jiosaavn.com/"},
         timeout=8,
     )
@@ -202,11 +216,91 @@ def saavn_direct_get(params: Dict[str, Any]) -> Any:
     return safe_json(r.text)
 
 
-def search_direct(query: str, limit: int = 20) -> List[Dict[str, Any]]:
+def get_songs_direct(song_ids: List[str]) -> List[Dict[str, Any]]:
+    clean_ids = [s for s in dict.fromkeys(song_ids) if s][:20]
+    if not clean_ids:
+        return []
     tracks: List[Dict[str, Any]] = []
     seen = set()
     try:
-        data = saavn_direct_get({"__call": "search.getResults", "q": query, "p": 1, "n": limit})
+        data = saavn_direct_get({"__call": "song.getDetails", "pids": ",".join(clean_ids)}, v4=False)
+        items: List[Any] = []
+        if isinstance(data, dict):
+            if isinstance(data.get("songs"), list):
+                items = data["songs"]
+            else:
+                for sid in clean_ids:
+                    if isinstance(data.get(sid), dict):
+                        items.append(data[sid])
+                if not items:
+                    items = [v for v in data.values() if isinstance(v, dict) and (v.get("id") or v.get("song"))]
+        for item in items:
+            t = normalize_direct_song(item)
+            if t and t["video_id"] not in seen:
+                seen.add(t["video_id"])
+                tracks.append(t)
+    except Exception:
+        pass
+    return tracks
+
+
+def search_autocomplete_direct(query: str, limit: int = 20) -> List[Dict[str, Any]]:
+    song_ids: List[str] = []
+    album_ids: List[str] = []
+    try:
+        data = saavn_direct_get({"__call": "autocomplete.get", "query": query}, v4=False)
+        if not isinstance(data, dict):
+            return []
+
+        for section in ("topquery", "songs"):
+            entries = (data.get(section) or {}).get("data") or []
+            for entry in entries:
+                if isinstance(entry, dict):
+                    etype = str(entry.get("type") or "").lower()
+                    sid = clean_text(entry.get("id"))
+                    if sid and (section == "songs" or etype == "song"):
+                        if sid not in song_ids:
+                            song_ids.append(sid)
+
+        for entry in ((data.get("albums") or {}).get("data") or [])[:2]:
+            if isinstance(entry, dict):
+                aid = clean_text(entry.get("id"))
+                if aid and aid not in album_ids:
+                    album_ids.append(aid)
+    except Exception:
+        return []
+
+    tracks = get_songs_direct(song_ids)
+    seen = {t["video_id"] for t in tracks}
+
+    # Enrich with songs from top matching album(s) so search returns a full list
+    if len(tracks) < 8 and album_ids:
+        for aid in album_ids:
+            try:
+                adata = saavn_direct_get({"__call": "content.getAlbumDetails", "albumid": aid}, v4=False)
+                for item in (adata.get("songs") if isinstance(adata, dict) else []) or []:
+                    t = normalize_direct_song(item)
+                    if t and t["video_id"] not in seen:
+                        seen.add(t["video_id"])
+                        tracks.append(t)
+                        if len(tracks) >= limit:
+                            return tracks
+            except Exception:
+                continue
+
+    return tracks[:limit]
+
+
+def search_direct(query: str, limit: int = 20) -> List[Dict[str, Any]]:
+    # 1. autocomplete.get -> song.getDetails (not blocked by JioSaavn WAF)
+    tracks = search_autocomplete_direct(query, limit=limit)
+    if tracks:
+        return tracks
+
+    # 2. Fallback: search.getResults
+    seen = set()
+    try:
+        data = saavn_direct_get({"__call": "search.getResults", "q": query, "p": 1, "n": limit}, v4=True)
         for item in (data.get("results") if isinstance(data, dict) else []) or []:
             t = normalize_direct_song(item)
             if t and t["video_id"] not in seen:
@@ -217,29 +311,13 @@ def search_direct(query: str, limit: int = 20) -> List[Dict[str, Any]]:
     return tracks
 
 
-def get_song_direct(song_id: str) -> Optional[Dict[str, Any]]:
-    try:
-        data = saavn_direct_get({"__call": "song.getDetails", "pids": song_id})
-        if isinstance(data, dict):
-            songs = data.get("songs")
-            if isinstance(songs, list) and songs:
-                return normalize_direct_song(songs[0])
-            if song_id in data and isinstance(data[song_id], dict):
-                return normalize_direct_song(data[song_id])
-    except Exception:
-        pass
-    return None
-
-
 def search_songs(query: str, limit: int = 20) -> List[Dict[str, Any]]:
-    # 1. Primary: personal Cloudflare Worker proxy
-    if SAAVN_PROXY_URL:
-        tracks = search_direct(query, limit=limit)
-        if tracks:
-            return tracks
+    # 1. Primary: Cloudflare Worker -> autocomplete.get + song.getDetails
+    tracks = search_direct(query, limit=limit)
+    if tracks:
+        return tracks
 
-    # 2. Fallback: public REST mirrors
-    tracks: List[Dict[str, Any]] = []
+    # 2. Backup: public REST mirror (works when daily quota resets)
     seen = set()
     for base in SAAVN_MIRRORS:
         try:
@@ -263,9 +341,6 @@ def search_songs(query: str, limit: int = 20) -> List[Dict[str, Any]]:
         except Exception:
             continue
 
-    # 3. Last resort: direct jiosaavn.com/api.php
-    if not SAAVN_PROXY_URL:
-        return search_direct(query, limit=limit)
     return []
 
 
@@ -296,10 +371,10 @@ def get_radio_songs(song_id: str, limit: int = 15) -> List[Dict[str, Any]]:
         except Exception:
             continue
 
-    # Fallback: look up song artist via Cloudflare Worker and search similar songs
-    base_track = get_song_direct(song_id)
-    if base_track and base_track.get("artists"):
-        artist = base_track["artists"].split(",")[0].strip()
+    # Fallback: look up song artist via Worker and search similar songs
+    base_list = get_songs_direct([song_id])
+    if base_list and base_list[0].get("artists"):
+        artist = base_list[0]["artists"].split(",")[0].strip()
         for t in search_songs(artist, limit=limit + 5):
             if t["video_id"] not in seen:
                 seen.add(t["video_id"])
@@ -374,10 +449,9 @@ def api_song():
     song_id = (request.args.get("id") or request.args.get("video_id") or "").strip()
     if not song_id:
         return jsonify({"error": "Missing song id"}), 400
-    if SAAVN_PROXY_URL:
-        track = get_song_direct(song_id)
-        if track:
-            return jsonify({"track": track})
+    found = get_songs_direct([song_id])
+    if found:
+        return jsonify({"track": found[0]})
     for base in SAAVN_MIRRORS:
         try:
             r = requests.get(f"{base}/songs/{song_id}", headers=HEADERS, timeout=8)
