@@ -310,45 +310,51 @@
   }
 
   // ---- Website Sync Rooms (PeerJS WebRTC P2P + Automatic NTP Sync) ----
-  function syncGuestTransportLocks() {
-    const isGuest = cloud.enabled && room.role === "guest";
-    if (dom.prevBtn) dom.prevBtn.disabled = isGuest;
-    if (dom.nextBtn) dom.nextBtn.disabled = isGuest;
-    if (dom.stopBtn) dom.stopBtn.disabled = isGuest;
-    if (dom.toggleBtn) dom.toggleBtn.disabled = isGuest;
-    if (dom.seekSlider) dom.seekSlider.disabled = isGuest;
+      // ---- Website Sync Rooms (MQTT over Secure WebSockets + Automatic NTP Sync) ----
+  const MQTT_BROKERS = [
+    "wss://broker.emqx.io:8084/mqtt",
+    "wss://broker.hivemq.com:8884/mqtt",
+  ];
+
+  function roomTopic(suffix) {
+    return `syncplay/v2/room/${room.code}/${suffix}`;
+  }
+
+  function mqttPublish(suffix, obj, retain = false) {
+    if (!room.mqttClient || !room.mqttClient.connected) return;
+    try {
+      const payload = obj === null ? "" : JSON.stringify(obj);
+      room.mqttClient.publish(roomTopic(suffix), payload, { qos: 0, retain });
+    } catch {}
   }
 
   function runAutoClockSync() {
-    if (room.role !== "guest" || !room.hostConn?.open) return;
+    if (room.role !== "guest" || !room.mqttClient?.connected) return;
     room.pingSamples = [];
     for (let i = 0; i < 6; i += 1) {
       setTimeout(() => {
-        if (room.role === "guest" && room.hostConn?.open) {
-          room.hostConn.send({ type: "ping", t0: Date.now() });
+        if (room.role === "guest" && room.mqttClient?.connected) {
+          mqttPublish("control", { type: "ping", from: room.clientId, t0: Date.now() });
         }
-      }, i * 120);
+      }, i * 150);
     }
   }
 
   function handleClockPong(data) {
-    if (!data || typeof data.t0 !== "number" || typeof data.hostTime !== "number") return;
+    if (!data || data.to !== room.clientId) return;
+    if (typeof data.t0 !== "number" || typeof data.hostTime !== "number") return;
     const rtt = Math.max(0, Date.now() - data.t0);
     const offset = data.hostTime - (data.t0 + rtt / 2);
     room.pingSamples.push({ rtt, offset });
     if (room.pingSamples.length >= 3) {
       const best = [...room.pingSamples].sort((a, b) => a.rtt - b.rtt).slice(0, 3);
       const offsets = best.map((s) => s.offset).sort((a, b) => a - b);
-      const nextOffset = Math.round(offsets[Math.floor(offsets.length / 2)]);
-      const offsetDelta = Math.abs(nextOffset - room.clockOffsetMs);
-      room.clockOffsetMs = nextOffset;
+      room.clockOffsetMs = Math.round(offsets[Math.floor(offsets.length / 2)]);
       room.rttMs = Math.round(best[0].rtt);
       if (dom.roomStatusText && room.role === "guest") {
         dom.roomStatusText.textContent = `Auto-synced to Room ${room.code} (ping ${room.rttMs} ms).`;
       }
-      if (room.lastSyncMsg && (room.pingSamples.length === 3 || offsetDelta > 15)) {
-        applyGuestSync(room.lastSyncMsg);
-      }
+      if (room.lastSyncMsg) applyGuestSync(room.lastSyncMsg);
     }
   }
 
@@ -366,7 +372,6 @@
     if (dom.guestDelayWrap) dom.guestDelayWrap.classList.toggle("is-hidden", room.role !== "guest");
     if (dom.guestUnmuteBtn && room.role !== "guest") dom.guestUnmuteBtn.classList.add("is-hidden");
     if (statusMsg && dom.roomStatusText) dom.roomStatusText.textContent = statusMsg;
-    syncGuestTransportLocks();
     renderCloudDevicesList();
   }
 
@@ -376,6 +381,7 @@
     const playing = cloud.audio ? !cloud.audio.paused && !cloud.audio.ended : false;
     return {
       type: "sync",
+      hostId: room.clientId,
       track,
       queue: cloud.queue.slice(0, 25),
       index: cloud.index,
@@ -387,17 +393,10 @@
 
   function rebuildAndBroadcastPeers() {
     if (room.role !== "host") return;
-    const rawPeers = [{ id: room.peer?.id || "host", name: getBrowserDeviceName(), role: "host" }];
-    room.guests.forEach((info, peerId) => rawPeers.push({ id: peerId, name: info.deviceName, role: "guest" }));
-    room.peerList = rawPeers.map((p) => ({ name: p.name, role: p.role, isSelf: p.role === "host" }));
-    room.guests.forEach((info, peerId) => {
-      if (info.conn?.open) {
-        info.conn.send({
-          type: "peers",
-          peers: rawPeers.map((p) => ({ name: p.name, role: p.role, isSelf: p.id === peerId })),
-        });
-      }
-    });
+    const rawPeers = [{ id: room.clientId, name: getBrowserDeviceName(), role: "host" }];
+    room.guests.forEach((info, id) => rawPeers.push({ id, name: info.deviceName, role: "guest" }));
+    room.peerList = rawPeers.map((p) => ({ name: p.name, role: p.role, isSelf: p.id === room.clientId }));
+    mqttPublish("control", { type: "peers", peers: rawPeers });
     updateRoomUi(
       room.guests.size
         ? `${room.guests.size + 1} devices connected in Room ${room.code}. Play any song to listen together.`
@@ -405,11 +404,9 @@
     );
   }
 
-  function broadcastRoomState(targetConn = null) {
+  function broadcastRoomState() {
     if (room.role !== "host") return;
-    const payload = buildRoomSnapshot();
-    if (targetConn?.open) { targetConn.send(payload); return; }
-    room.guests.forEach((info) => { if (info.conn?.open) info.conn.send(payload); });
+    mqttPublish("state", buildRoomSnapshot(), true);
   }
 
   async function ensureTrackStreamUrl(track) {
@@ -419,19 +416,10 @@
       const data = await apiJson(`/api/song?id=${encodeURIComponent(track.video_id)}`);
       if (data.track?.stream_url) {
         track.stream_url = data.track.stream_url;
-        if (data.track.fallback_stream_url) {
-          track.fallback_stream_url = data.track.fallback_stream_url;
-        }
         return track.stream_url;
       }
     } catch {}
     return "";
-  }
-
-  function computeGuestTargetSec(msg) {
-    const estHostNow = Date.now() + room.clockOffsetMs;
-    const elapsedSec = msg.isPlaying ? Math.max(0, (estHostNow - Number(msg.sentAt || estHostNow)) / 1000) : 0;
-    return Math.max(0, Number(msg.position || 0) + elapsedSec + room.delayMs / 1000);
   }
 
   async function applyGuestSync(msg) {
@@ -445,7 +433,6 @@
     const track = msg.track || cloud.queue[cloud.index] || null;
     initCloudPlayer();
     if (!track) {
-      cloud.playToken += 1;
       if (cloud.audio) {
         cloud.audio.pause();
         cloud.audio.removeAttribute("src");
@@ -453,67 +440,55 @@
       }
       cloud.currentTrackId = "";
       cloud.wantPlaying = false;
-      releaseWakeLock();
       syncCloudUi();
       return;
     }
 
     cloud.wantPlaying = Boolean(msg.isPlaying);
     if (cloud.wantPlaying) requestWakeLock();
-    else releaseWakeLock();
+    const estHostNow = Date.now() + room.clockOffsetMs;
+    const elapsedSec = msg.isPlaying ? Math.max(0, (estHostNow - Number(msg.sentAt || estHostNow)) / 1000) : 0;
+    const targetSec = Math.max(0, Number(msg.position || 0) + elapsedSec + room.delayMs / 1000);
 
-    const token = ++cloud.playToken;
     const streamUrl = await ensureTrackStreamUrl(track);
-    if (token !== cloud.playToken || room.role !== "guest" || !streamUrl || !cloud.audio) return;
-
-    const latestMsg = room.lastSyncMsg || msg;
-    const targetSec = computeGuestTargetSec(latestMsg);
+    if (!streamUrl || !cloud.audio) return;
 
     if (cloud.currentTrackId !== track.video_id) {
       cloud.currentTrackId = track.video_id;
-      cloud.triedFallbackForTrackId = "";
-      cloud.consecutiveErrors = 0;
       cloud.audio.src = streamUrl;
       cloud.audio.volume = Math.min(1, Math.max(0, cloud.volume / 100));
       cloud.audio.playbackRate = 1.0;
 
       const seekAndPlay = () => {
-        if (!cloud.audio || room.role !== "guest" || cloud.currentTrackId !== track.video_id) return;
-        const freshMsg = room.lastSyncMsg || latestMsg;
-        const freshTarget = computeGuestTargetSec(freshMsg);
+        if (!cloud.audio) return;
+        const nowHost = Date.now() + room.clockOffsetMs;
+        const freshElapsed = msg.isPlaying ? Math.max(0, (nowHost - Number(msg.sentAt || nowHost)) / 1000) : 0;
+        const freshTarget = Math.max(0, Number(msg.position || 0) + freshElapsed + room.delayMs / 1000);
         try { cloud.audio.currentTime = freshTarget; } catch {}
-        if (freshMsg.isPlaying) {
+        if (msg.isPlaying) {
           cloud.audio.play()
             .then(() => dom.guestUnmuteBtn?.classList.add("is-hidden"))
             .catch(() => dom.guestUnmuteBtn?.classList.remove("is-hidden"));
-        } else {
-          cloud.audio.pause();
         }
       };
       if (cloud.audio.readyState >= 1) seekAndPlay();
       else cloud.audio.addEventListener("loadedmetadata", seekAndPlay, { once: true });
     } else {
-      // Wait for metadata before seeking on an in-flight track load
-      if (cloud.audio.readyState < 1) {
-        syncCloudUi();
-        return;
-      }
-
       const drift = targetSec - Number(cloud.audio.currentTime || 0);
       if (Math.abs(drift) > 0.45) {
-        try { cloud.audio.currentTime = targetSec; } catch {}
+        cloud.audio.currentTime = targetSec;
         cloud.audio.playbackRate = 1.0;
-      } else if (latestMsg.isPlaying && Math.abs(drift) > 0.08) {
+      } else if (msg.isPlaying && Math.abs(drift) > 0.08) {
         cloud.audio.playbackRate = drift > 0 ? 1.04 : 0.96;
       } else {
         cloud.audio.playbackRate = 1.0;
       }
 
-      if (latestMsg.isPlaying && cloud.audio.paused) {
+      if (msg.isPlaying && cloud.audio.paused) {
         cloud.audio.play()
           .then(() => dom.guestUnmuteBtn?.classList.add("is-hidden"))
           .catch(() => dom.guestUnmuteBtn?.classList.remove("is-hidden"));
-      } else if (!latestMsg.isPlaying && !cloud.audio.paused) {
+      } else if (!msg.isPlaying && !cloud.audio.paused) {
         cloud.audio.pause();
         cloud.audio.playbackRate = 1.0;
       }
@@ -524,17 +499,29 @@
   function leaveRoom(message = "Left Sync Room.") {
     if (room.heartbeatTimer) { clearInterval(room.heartbeatTimer); room.heartbeatTimer = null; }
     if (room.clockSyncTimer) { clearInterval(room.clockSyncTimer); room.clockSyncTimer = null; }
-    if (room.delayTimer) { clearTimeout(room.delayTimer); room.delayTimer = null; }
+    if (room.connectTimer) { clearTimeout(room.connectTimer); room.connectTimer = null; }
     if (cloud.audio) cloud.audio.playbackRate = 1.0;
+
+    if (room.mqttClient?.connected && room.code) {
+      if (room.role === "host") {
+        mqttPublish("control", { type: "closed", from: room.clientId });
+        mqttPublish("state", null, true);
+      } else if (room.role === "guest") {
+        mqttPublish("control", { type: "bye", from: room.clientId });
+      }
+    }
+    if (room.mqttClient) {
+      try { room.mqttClient.end(true); } catch {}
+      room.mqttClient = null;
+    }
+
     room.clockOffsetMs = 0;
     room.rttMs = 0;
     room.pingSamples = [];
-    if (room.hostConn) { try { room.hostConn.close(); } catch {} room.hostConn = null; }
-    room.guests.forEach((info) => { try { info.conn.close(); } catch {} });
     room.guests.clear();
-    if (room.peer) { try { room.peer.destroy(); } catch {} room.peer = null; }
     room.role = null;
     room.code = "";
+    room.clientId = "";
     room.peerList = [];
     room.lastSyncMsg = null;
     const url = new URL(window.location.href);
@@ -544,126 +531,144 @@
     syncCloudUi();
   }
 
-  function createSyncRoom(attempt = 0) {
-    if (typeof window.Peer !== "function") {
+  function connectRoomBroker(brokerIndex = 0) {
+    if (typeof window.mqtt?.connect !== "function") {
       showError("Sync Room library is still loading. Please try again in a second.");
-      return;
-    }
-    if (attempt >= 5) {
-      showError("Could not allocate a unique Sync Room code. Please try again.");
       leaveRoom("Could not start Sync Room.");
       return;
     }
+    const brokerUrl = MQTT_BROKERS[brokerIndex];
+    if (!brokerUrl) {
+      showError("Could not reach Sync Room relay servers. Check your internet connection.");
+      leaveRoom("Connection failed. Try again.");
+      return;
+    }
+
+    const clientId = `syncplay_${room.role}_${room.code}_${Math.random().toString(16).slice(2, 8)}`;
+    room.clientId = clientId;
+    const client = window.mqtt.connect(brokerUrl, {
+      clientId,
+      clean: true,
+      connectTimeout: 6000,
+      reconnectPeriod: 2000,
+      keepalive: 30,
+      will: {
+        topic: roomTopic("control"),
+        payload: JSON.stringify({ type: room.role === "host" ? "closed" : "bye", from: clientId }),
+        qos: 0,
+        retain: false,
+      },
+    });
+    room.mqttClient = client;
+
+    let connectedOnce = false;
+    room.connectTimer = setTimeout(() => {
+      if (!connectedOnce && room.mqttClient === client) {
+        try { client.end(true); } catch {}
+        connectRoomBroker(brokerIndex + 1);
+      }
+    }, 5500);
+
+    client.on("connect", () => {
+      connectedOnce = true;
+      if (room.connectTimer) { clearTimeout(room.connectTimer); room.connectTimer = null; }
+      client.subscribe([roomTopic("state"), roomTopic("control")]);
+
+      if (room.role === "host") {
+        const url = new URL(window.location.href);
+        url.searchParams.set("room", room.code);
+        window.history.replaceState({}, "", url.toString());
+        rebuildAndBroadcastPeers();
+        broadcastRoomState();
+        if (room.heartbeatTimer) clearInterval(room.heartbeatTimer);
+        room.heartbeatTimer = setInterval(() => {
+          if (room.role === "host" && room.mqttClient?.connected) broadcastRoomState();
+        }, 2000);
+      } else if (room.role === "guest") {
+        mqttPublish("control", { type: "hello", from: clientId, deviceName: getBrowserDeviceName() });
+        updateRoomUi(`Connected to Room ${room.code}. Auto-syncing clock...`);
+        runAutoClockSync();
+        if (room.clockSyncTimer) clearInterval(room.clockSyncTimer);
+        room.clockSyncTimer = setInterval(runAutoClockSync, 15000);
+      }
+    });
+
+    client.on("message", (topic, rawPayload) => {
+      const text = rawPayload ? rawPayload.toString() : "";
+      if (!text) return;
+      let data;
+      try { data = JSON.parse(text); } catch { return; }
+      if (!data || typeof data !== "object") return;
+
+      if (topic === roomTopic("state")) {
+        if (room.role === "guest" && data.type === "sync") {
+          applyGuestSync(data);
+        }
+        return;
+      }
+
+      if (topic === roomTopic("control")) {
+        if (room.role === "host") {
+          if (data.type === "hello" && data.from) {
+            room.guests.set(data.from, { deviceName: String(data.deviceName || "Connected Device") });
+            rebuildAndBroadcastPeers();
+            broadcastRoomState();
+          } else if (data.type === "bye" && data.from) {
+            room.guests.delete(data.from);
+            rebuildAndBroadcastPeers();
+          } else if (data.type === "ping" && data.from) {
+            mqttPublish("control", { type: "pong", to: data.from, t0: data.t0, hostTime: Date.now() });
+          }
+        } else if (room.role === "guest") {
+          if (data.type === "pong") {
+            handleClockPong(data);
+          } else if (data.type === "peers" && Array.isArray(data.peers)) {
+            room.peerList = data.peers.map((p) => ({
+              name: p.name,
+              role: p.role,
+              isSelf: p.id === room.clientId,
+            }));
+            renderCloudDevicesList();
+          } else if (data.type === "closed") {
+            leaveRoom("Host ended the Sync Room.");
+          }
+        }
+      }
+    });
+
+    client.on("error", () => {
+      if (!connectedOnce && room.mqttClient === client) {
+        if (room.connectTimer) { clearTimeout(room.connectTimer); room.connectTimer = null; }
+        try { client.end(true); } catch {}
+        connectRoomBroker(brokerIndex + 1);
+      }
+    });
+  }
+
+  function createSyncRoom() {
+    showError("");
     leaveRoom("");
     const code = String(Math.floor(1000 + Math.random() * 9000));
     room.role = "host";
     room.code = code;
     room.peerList = [{ name: getBrowserDeviceName(), role: "host", isSelf: true }];
     updateRoomUi(`Creating Room ${code}...`);
-
-    const peer = new window.Peer(`syncplay-room-${code}`);
-    room.peer = peer;
-
-    peer.on("open", () => {
-      const url = new URL(window.location.href);
-      url.searchParams.set("room", code);
-      window.history.replaceState({}, "", url.toString());
-      rebuildAndBroadcastPeers();
-      room.heartbeatTimer = setInterval(() => {
-        if (room.role === "host" && room.guests.size > 0) broadcastRoomState();
-      }, 1500);
-    });
-
-    peer.on("disconnected", () => {
-      if (room.peer === peer && !peer.destroyed) {
-        try { peer.reconnect(); } catch {}
-      }
-    });
-
-    peer.on("connection", (conn) => {
-      conn.on("open", () => {
-        room.guests.set(conn.peer, { conn, deviceName: "Connected Device" });
-        rebuildAndBroadcastPeers();
-        broadcastRoomState(conn);
-      });
-      conn.on("data", (data) => {
-        if (!data || typeof data !== "object") return;
-        if (data.type === "ping") {
-          if (conn.open) conn.send({ type: "pong", t0: data.t0, hostTime: Date.now() });
-        } else if (data.type === "hello") {
-          room.guests.set(conn.peer, { conn, deviceName: String(data.deviceName || "Connected Device") });
-          rebuildAndBroadcastPeers();
-          broadcastRoomState(conn);
-        }
-      });
-      const drop = () => { room.guests.delete(conn.peer); rebuildAndBroadcastPeers(); };
-      conn.on("close", drop);
-      conn.on("error", drop);
-    });
-
-    peer.on("error", (err) => {
-      if (err?.type === "unavailable-id") { createSyncRoom(attempt + 1); return; }
-      showError(`Sync Room error: ${err?.message || err?.type || "Connection failed"}`);
-      leaveRoom("Could not start Sync Room. Try again.");
-    });
+    connectRoomBroker(0);
   }
 
   function joinSyncRoom(rawCode) {
     const code = String(rawCode || "").replace(/\D/g, "").slice(0, 6);
     if (!code) { showError("Enter the 4-digit Room code shown on Phone 1."); return; }
-    if (typeof window.Peer !== "function") {
-      showError("Sync Room library is still loading. Please try again in a second.");
-      return;
-    }
     showError("");
     leaveRoom("");
     initCloudPlayer();
-
     room.role = "guest";
     room.code = code;
     room.peerList = [{ name: getBrowserDeviceName(), role: "guest", isSelf: true }];
     updateRoomUi(`Connecting to Room ${code}...`);
-
-    const peer = new window.Peer();
-    room.peer = peer;
-
-    peer.on("open", () => {
-      const conn = peer.connect(`syncplay-room-${code}`, { reliable: true });
-      room.hostConn = conn;
-      conn.on("open", () => {
-        conn.send({ type: "hello", deviceName: getBrowserDeviceName() });
-        updateRoomUi(`Connected to Room ${code}. Auto-syncing clock...`);
-        runAutoClockSync();
-        room.clockSyncTimer = setInterval(runAutoClockSync, 15000);
-      });
-      conn.on("data", (data) => {
-        if (!data || typeof data !== "object") return;
-        if (data.type === "pong") handleClockPong(data);
-        else if (data.type === "sync") applyGuestSync(data);
-        else if (data.type === "peers" && Array.isArray(data.peers)) {
-          room.peerList = data.peers;
-          renderCloudDevicesList();
-        }
-      });
-      conn.on("close", () => leaveRoom("Host ended the Sync Room."));
-      conn.on("error", () => leaveRoom("Lost connection to Room Host."));
-    });
-
-    peer.on("disconnected", () => {
-      if (room.peer === peer && !peer.destroyed) {
-        try { peer.reconnect(); } catch {}
-      }
-    });
-
-    peer.on("error", (err) => {
-      showError(
-        err?.type === "peer-unavailable"
-          ? `Room ${code} not found. Make sure Phone 1 clicked Create Sync Room first.`
-          : `Sync Room error: ${err?.message || err?.type || "Could not connect"}`
-      );
-      leaveRoom(`Could not join Room ${code}.`);
-    });
+    connectRoomBroker(0);
   }
+                    
 
   // ---- Native HTML5 Cloud Audio Player ----
   function initCloudPlayer() {
