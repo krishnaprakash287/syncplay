@@ -21,6 +21,7 @@
     localDeviceToolbar: $("local-device-toolbar"),
     showAllApis: $("show-all-apis"),
     refreshBtn: $("refresh-btn"),
+    resyncBtn: $("resync-btn"),
     autoSyncBtn: $("auto-sync-btn"),
     micSelect: $("mic-select"),
     syncReport: $("sync-report"),
@@ -80,8 +81,7 @@
     volume: 85,
     wakeLock: null,
     lastMediaTrackId: "",
-    playToken: 0,
-    consecutiveErrors: 0,
+    pendingMetaHandler: null,
     triedFallbackForTrackId: "",
   };
 
@@ -93,7 +93,6 @@
     guests: new Map(),
     peerList: [],
     delayMs: 0,
-    delayTimer: null,
     clockOffsetMs: 0,
     rttMs: 0,
     pingSamples: [],
@@ -159,17 +158,15 @@
       try { navigator.mediaSession.setActionHandler(action, fn); } catch {}
     };
     on("play", () => {
-      if (!cloud.audio || room.role === "guest") return;
+      if (!cloud.audio) return;
       cloud.wantPlaying = true;
-      requestWakeLock();
       cloud.audio.play().catch(() => {});
       syncCloudUi();
       if (room.role === "host") broadcastRoomState();
     });
     on("pause", () => {
-      if (!cloud.audio || room.role === "guest") return;
+      if (!cloud.audio) return;
       cloud.wantPlaying = false;
-      releaseWakeLock();
       cloud.audio.pause();
       syncCloudUi();
       if (room.role === "host") broadcastRoomState();
@@ -309,8 +306,7 @@
     }
   }
 
-  // ---- Website Sync Rooms (PeerJS WebRTC P2P + Automatic NTP Sync) ----
-      // ---- Website Sync Rooms (MQTT over Secure WebSockets + Automatic NTP Sync) ----
+  // ---- Website Sync Rooms (MQTT over Secure WebSockets + Automatic NTP Sync) ----
   const MQTT_BROKERS = [
     "wss://broker.emqx.io:8084/mqtt",
     "wss://broker.hivemq.com:8884/mqtt",
@@ -372,13 +368,23 @@
     if (dom.guestDelayWrap) dom.guestDelayWrap.classList.toggle("is-hidden", room.role !== "guest");
     if (dom.guestUnmuteBtn && room.role !== "guest") dom.guestUnmuteBtn.classList.add("is-hidden");
     if (statusMsg && dom.roomStatusText) dom.roomStatusText.textContent = statusMsg;
+    syncGuestTransportLocks();
     renderCloudDevicesList();
+  }
+
+  function syncGuestTransportLocks() {
+    const isGuest = cloud.enabled && room.role === "guest";
+    if (dom.prevBtn) dom.prevBtn.disabled = isGuest;
+    if (dom.nextBtn) dom.nextBtn.disabled = isGuest;
+    if (dom.stopBtn) dom.stopBtn.disabled = isGuest;
+    if (dom.seekSlider) dom.seekSlider.disabled = isGuest;
   }
 
   function buildRoomSnapshot() {
     const track = cloud.queue[cloud.index] || null;
     const pos = cloud.audio ? Number(cloud.audio.currentTime || 0) : 0;
-    const playing = cloud.audio ? !cloud.audio.paused && !cloud.audio.ended : false;
+    const audioPlaying = cloud.audio ? !cloud.audio.paused && !cloud.audio.ended : false;
+    const playing = Boolean(track) && (cloud.wantPlaying || audioPlaying);
     return {
       type: "sync",
       hostId: room.clientId,
@@ -434,6 +440,10 @@
     initCloudPlayer();
     if (!track) {
       if (cloud.audio) {
+        if (cloud.pendingMetaHandler) {
+          cloud.audio.removeEventListener("loadedmetadata", cloud.pendingMetaHandler);
+          cloud.pendingMetaHandler = null;
+        }
         cloud.audio.pause();
         cloud.audio.removeAttribute("src");
         cloud.audio.load();
@@ -451,32 +461,42 @@
     const targetSec = Math.max(0, Number(msg.position || 0) + elapsedSec + room.delayMs / 1000);
 
     const streamUrl = await ensureTrackStreamUrl(track);
-    if (!streamUrl || !cloud.audio) return;
+    if (!streamUrl || !cloud.audio || room.role !== "guest") return;
 
     if (cloud.currentTrackId !== track.video_id) {
       cloud.currentTrackId = track.video_id;
-      cloud.audio.src = streamUrl;
-      cloud.audio.volume = Math.min(1, Math.max(0, cloud.volume / 100));
+      cloud.triedFallbackForTrackId = "";
+      if (cloud.pendingMetaHandler) {
+        cloud.audio.removeEventListener("loadedmetadata", cloud.pendingMetaHandler);
+        cloud.pendingMetaHandler = null;
+      }
       cloud.audio.playbackRate = 1.0;
+      cloud.audio.volume = Math.min(1, Math.max(0, cloud.volume / 100));
+      cloud.audio.src = streamUrl;
+      cloud.audio.load();
 
       const seekAndPlay = () => {
-        if (!cloud.audio) return;
+        cloud.pendingMetaHandler = null;
+        if (!cloud.audio || room.role !== "guest") return;
+        const latest = room.lastSyncMsg || msg;
+        if ((latest.track?.video_id || "") !== track.video_id) return;
         const nowHost = Date.now() + room.clockOffsetMs;
-        const freshElapsed = msg.isPlaying ? Math.max(0, (nowHost - Number(msg.sentAt || nowHost)) / 1000) : 0;
-        const freshTarget = Math.max(0, Number(msg.position || 0) + freshElapsed + room.delayMs / 1000);
+        const freshElapsed = latest.isPlaying ? Math.max(0, (nowHost - Number(latest.sentAt || nowHost)) / 1000) : 0;
+        const freshTarget = Math.max(0, Number(latest.position || 0) + freshElapsed + room.delayMs / 1000);
         try { cloud.audio.currentTime = freshTarget; } catch {}
-        if (msg.isPlaying) {
+        if (latest.isPlaying) {
           cloud.audio.play()
             .then(() => dom.guestUnmuteBtn?.classList.add("is-hidden"))
             .catch(() => dom.guestUnmuteBtn?.classList.remove("is-hidden"));
         }
       };
+      cloud.pendingMetaHandler = seekAndPlay;
       if (cloud.audio.readyState >= 1) seekAndPlay();
       else cloud.audio.addEventListener("loadedmetadata", seekAndPlay, { once: true });
     } else {
       const drift = targetSec - Number(cloud.audio.currentTime || 0);
       if (Math.abs(drift) > 0.45) {
-        cloud.audio.currentTime = targetSec;
+        try { cloud.audio.currentTime = targetSec; } catch {}
         cloud.audio.playbackRate = 1.0;
       } else if (msg.isPlaying && Math.abs(drift) > 0.08) {
         cloud.audio.playbackRate = drift > 0 ? 1.04 : 0.96;
@@ -484,7 +504,7 @@
         cloud.audio.playbackRate = 1.0;
       }
 
-      if (msg.isPlaying && cloud.audio.paused) {
+      if (msg.isPlaying && (cloud.audio.paused || cloud.audio.ended)) {
         cloud.audio.play()
           .then(() => dom.guestUnmuteBtn?.classList.add("is-hidden"))
           .catch(() => dom.guestUnmuteBtn?.classList.remove("is-hidden"));
@@ -546,19 +566,22 @@
 
     const clientId = `syncplay_${room.role}_${room.code}_${Math.random().toString(16).slice(2, 8)}`;
     room.clientId = clientId;
-    const client = window.mqtt.connect(brokerUrl, {
+    const connectOpts = {
       clientId,
       clean: true,
       connectTimeout: 6000,
       reconnectPeriod: 2000,
-      keepalive: 30,
-      will: {
+      keepalive: 60,
+    };
+    if (room.role === "guest") {
+      connectOpts.will = {
         topic: roomTopic("control"),
-        payload: JSON.stringify({ type: room.role === "host" ? "closed" : "bye", from: clientId }),
+        payload: JSON.stringify({ type: "bye", from: clientId }),
         qos: 0,
         retain: false,
-      },
-    });
+      };
+    }
+    const client = window.mqtt.connect(brokerUrl, connectOpts);
     room.mqttClient = client;
 
     let connectedOnce = false;
@@ -668,7 +691,6 @@
     updateRoomUi(`Connecting to Room ${code}...`);
     connectRoomBroker(0);
   }
-                    
 
   // ---- Native HTML5 Cloud Audio Player ----
   function initCloudPlayer() {
@@ -681,7 +703,6 @@
 
     audio.addEventListener("play", () => {
       if (!cloud.enabled) return;
-      cloud.consecutiveErrors = 0;
       dom.guestUnmuteBtn?.classList.add("is-hidden");
       syncCloudUi();
       if (room.role === "host") broadcastRoomState();
@@ -696,7 +717,7 @@
       if (room.role !== "guest" && cloud.index + 1 < cloud.queue.length) {
         cloudPlayIndex(cloud.index + 1);
       } else {
-        releaseWakeLock();
+        if (room.role !== "guest") cloud.wantPlaying = false;
         syncCloudUi();
         if (room.role === "host") broadcastRoomState();
       }
@@ -706,53 +727,39 @@
     audio.addEventListener("error", () => {
       if (!cloud.enabled || !cloud.currentTrackId) return;
       const track = cloud.queue[cloud.index];
-      // Try lower-bitrate fallback URL once before skipping
       if (
         track &&
         track.fallback_stream_url &&
-        cloud.triedFallbackForTrackId !== track.video_id &&
-        cloud.audio.src !== track.fallback_stream_url
+        track.fallback_stream_url !== audio.src &&
+        cloud.triedFallbackForTrackId !== track.video_id
       ) {
         cloud.triedFallbackForTrackId = track.video_id;
-        cloud.audio.src = track.fallback_stream_url;
-        if (cloud.wantPlaying) cloud.audio.play().catch(() => {});
+        audio.src = track.fallback_stream_url;
+        audio.load();
+        if (cloud.wantPlaying) audio.play().catch(() => {});
         return;
       }
-
-      cloud.consecutiveErrors += 1;
-      if (cloud.consecutiveErrors >= 3) {
-        cloud.wantPlaying = false;
-        releaseWakeLock();
-        showError("Multiple tracks failed to load. Check your internet connection and tap Play.");
-        syncCloudUi();
-        return;
-      }
-
       showError("Audio stream failed to load. Skipping to next track...");
-      if (room.role !== "guest" && cloud.index + 1 < cloud.queue.length) {
-        cloudPlayIndex(cloud.index + 1);
-      }
+      if (room.role !== "guest" && cloud.index + 1 < cloud.queue.length) cloudPlayIndex(cloud.index + 1);
     });
   }
 
   async function cloudPlayIndex(idx) {
     if (idx < 0 || idx >= cloud.queue.length) return;
-    const token = ++cloud.playToken;
     cloud.index = idx;
     cloud.wantPlaying = true;
-    cloud.triedFallbackForTrackId = "";
     requestWakeLock();
     const track = cloud.queue[idx];
     initCloudPlayer();
 
     const streamUrl = await ensureTrackStreamUrl(track);
-    if (token !== cloud.playToken) return;
     if (!streamUrl) {
       showError("Could not get audio stream for this track.");
       return;
     }
 
     cloud.currentTrackId = track.video_id;
+    cloud.triedFallbackForTrackId = "";
     cloud.audio.playbackRate = 1.0;
     cloud.audio.src = streamUrl;
     cloud.audio.volume = Math.min(1, Math.max(0, cloud.volume / 100));
@@ -769,7 +776,6 @@
       showError("You are in Guest mode. Leave the room or ask the Host to change the song.");
       return;
     }
-    cloud.consecutiveErrors = 0;
     cloud.queue = [track];
     cloud.index = 0;
     switchTab("queue");
@@ -824,7 +830,7 @@
     dom.roomPanel?.classList.remove("is-hidden");
     if (dom.devicesSubtitle) dom.devicesSubtitle.textContent = "Sync multiple phones & laptops over the web";
     if (dom.refreshBtn) dom.refreshBtn.disabled = false;
-    if (dom.masterVolSlider) dom.masterVolSlider.max = "100";
+    if (dom.resyncBtn) dom.resyncBtn.disabled = true;
     dom.autoSyncBtn?.classList.add("is-hidden");
     syncGuestTransportLocks();
     renderCloudDevicesList();
@@ -842,13 +848,7 @@
     }
     syncCloudUi();
   }
-  function syncGuestTransportLocks() {
-    const isGuest = cloud.enabled && room.role === "guest";
-    if (dom.prevBtn) dom.prevBtn.disabled = isGuest;
-    if (dom.nextBtn) dom.nextBtn.disabled = isGuest;
-    if (dom.stopBtn) dom.stopBtn.disabled = isGuest;
-    if (dom.seekSlider) dom.seekSlider.disabled = isGuest;
-  }
+
   // ---- Shared UI Helpers ----
   function fmtTime(seconds) {
     const sec = Math.max(0, Math.floor(Number(seconds) || 0));
@@ -1272,12 +1272,6 @@
   dom.showAllApis?.addEventListener("change", () => loadDevices(false));
   dom.createRoomBtn?.addEventListener("click", () => createSyncRoom());
   dom.joinRoomBtn?.addEventListener("click", () => joinSyncRoom(dom.roomCodeInput?.value || ""));
-  dom.roomCodeInput?.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      joinSyncRoom(dom.roomCodeInput.value || "");
-    }
-  });
   dom.leaveRoomBtn?.addEventListener("click", () => leaveRoom("Left Sync Room."));
 
   dom.copyRoomBtn?.addEventListener("click", async () => {
@@ -1301,14 +1295,15 @@
   dom.guestDelaySlider?.addEventListener("input", () => {
     room.delayMs = Number(dom.guestDelaySlider.value) || 0;
     if (dom.guestDelayVal) dom.guestDelayVal.textContent = `${room.delayMs > 0 ? "+" : ""}${room.delayMs} ms`;
-    if (room.delayTimer) clearTimeout(room.delayTimer);
-    room.delayTimer = setTimeout(() => {
-      room.delayTimer = null;
-      if (room.role === "guest" && room.lastSyncMsg) applyGuestSync(room.lastSyncMsg);
-    }, 60);
+    if (room.role === "guest" && room.lastSyncMsg) applyGuestSync(room.lastSyncMsg);
   });
 
   dom.refreshBtn?.addEventListener("click", () => (cloud.enabled ? loadBrowserDevices(true) : loadDevices(true)));
+
+  dom.resyncBtn?.addEventListener("click", async () => {
+    if (cloud.enabled) return;
+    try { applyState(await apiJson("/api/devices/resync", { method: "POST" })); } catch (err) { showError(err.message); }
+  });
 
   dom.autoSyncBtn?.addEventListener("click", async () => {
     if (cloud.enabled) return;
@@ -1342,14 +1337,13 @@
 
   dom.toggleBtn.addEventListener("click", async () => {
     if (cloud.enabled) {
-      if (room.role === "guest" || !cloud.audio || !cloud.currentTrackId) return;
+      if (!cloud.audio || !cloud.currentTrackId) return;
       if (!cloud.audio.paused) {
         cloud.wantPlaying = false;
         releaseWakeLock();
         cloud.audio.pause();
       } else {
         cloud.wantPlaying = true;
-        cloud.consecutiveErrors = 0;
         requestWakeLock();
         cloud.audio.play().catch(() => {});
       }
@@ -1363,7 +1357,6 @@
   dom.stopBtn.addEventListener("click", async () => {
     if (cloud.enabled) {
       if (room.role === "guest") return;
-      cloud.playToken += 1;
       cloud.wantPlaying = false;
       releaseWakeLock();
       if (cloud.audio) {
