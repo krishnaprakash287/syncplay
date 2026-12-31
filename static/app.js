@@ -842,7 +842,13 @@
     }
     syncCloudUi();
   }
-
+  function syncGuestTransportLocks() {
+    const isGuest = cloud.enabled && room.role === "guest";
+    if (dom.prevBtn) dom.prevBtn.disabled = isGuest;
+    if (dom.nextBtn) dom.nextBtn.disabled = isGuest;
+    if (dom.stopBtn) dom.stopBtn.disabled = isGuest;
+    if (dom.seekSlider) dom.seekSlider.disabled = isGuest;
+  }
   // ---- Shared UI Helpers ----
   function fmtTime(seconds) {
     const sec = Math.max(0, Math.floor(Number(seconds) || 0));
