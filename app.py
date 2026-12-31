@@ -345,7 +345,45 @@ def api_song():
         return jsonify({"error": "Song not found"}), 404
     except Exception as exc:
         return jsonify({"error": f"Song lookup failed: {exc}"}), 502
+@app.route("/api/debug")
+def api_debug():
+    q = (request.args.get("q") or "kesariya").strip()
+    out = {"region": os.environ.get("VERCEL_REGION", "unknown")}
+    try:
+        r1 = requests.get(
+            f"{SAAVN_SUMIT_BASE}/search/songs",
+            params={"query": q, "page": 0, "limit": 2},
+            headers=HEADERS,
+            timeout=10,
+        )
+        out["sumit_status"] = r1.status_code
+        out["sumit_sample"] = r1.text[:400]
+    except Exception as e:
+        out["sumit_error"] = str(e)
 
+    try:
+        r2 = requests.get(
+            SAAVN_DIRECT_URL,
+            params={
+                "__call": "search.getResults",
+                "q": q,
+                "p": 1,
+                "n": 2,
+                "_format": "json",
+                "_marker": "0",
+                "ctx": "web6dot0",
+                "api_version": "4",
+                "cc": "in",
+            },
+            headers={**HEADERS, "Referer": "https://www.jiosaavn.com/"},
+            timeout=10,
+        )
+        out["direct_status"] = r2.status_code
+        out["direct_sample"] = r2.text[:400]
+    except Exception as e:
+        out["direct_error"] = str(e)
+
+    return jsonify(out)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
