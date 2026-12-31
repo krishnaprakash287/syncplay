@@ -16,7 +16,12 @@ app = Flask(
     static_folder=os.path.join(BASE_DIR, "static"),
 )
 
-SAAVN_SUMIT_BASE = "https://saavn.sumit.co/api"
+_custom_base = (os.environ.get("SAAVN_API_BASE") or "").strip().rstrip("/")
+SAAVN_MIRRORS: List[str] = [
+    *([_custom_base] if _custom_base else []),
+    "https://saavnx.vercel.app/api",
+    "https://saavn.sumit.co/api",
+]
 SAAVN_DIRECT_URL = "https://www.jiosaavn.com/api.php"
 HEADERS = {
     "User-Agent": (
@@ -64,7 +69,7 @@ def pick_best_media(items: Any, prefer: tuple[str, ...]) -> str:
     return force_https(last.get("url") or last.get("link") or "") if isinstance(last, dict) else ""
 
 
-def normalize_sumit_song(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def normalize_mirror_song(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not isinstance(item, dict):
         return None
     song_id = clean_text(item.get("id"))
@@ -154,7 +159,15 @@ def normalize_direct_song(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         dur_sec = 0
 
     album = clean_text(more.get("album") or item.get("album"))
-    artists = clean_text(more.get("primary_artists") or item.get("primary_artists") or more.get("singers") or item.get("subtitle")) or "Unknown Artist"
+    artists = (
+        clean_text(
+            more.get("primary_artists")
+            or item.get("primary_artists")
+            or more.get("singers")
+            or item.get("subtitle")
+        )
+        or "Unknown Artist"
+    )
     thumb = force_https(str(item.get("image") or more.get("image") or "")).replace("150x150", "500x500")
 
     return {
@@ -175,52 +188,57 @@ def search_songs(query: str, limit: int = 20) -> List[Dict[str, Any]]:
     tracks: List[Dict[str, Any]] = []
     seen = set()
 
-    # 1. Primary: saavn.sumit.co (works from any Vercel region, already decrypted HTTPS)
+    # 1. Try JioSaavn REST mirrors with automatic failover
+    for base in SAAVN_MIRRORS:
+        try:
+            r = requests.get(
+                f"{base}/search/songs",
+                params={"query": query, "page": 0, "limit": limit},
+                headers=HEADERS,
+                timeout=8,
+            )
+            if r.ok:
+                payload = r.json()
+                data = payload.get("data") if isinstance(payload, dict) else {}
+                results = (data.get("results") if isinstance(data, dict) else data) or []
+                for item in results:
+                    t = normalize_mirror_song(item)
+                    if t and t["video_id"] not in seen:
+                        seen.add(t["video_id"])
+                        tracks.append(t)
+                if tracks:
+                    return tracks
+        except Exception:
+            continue
+
+    # 2. Final fallback: direct jiosaavn.com/api.php
     try:
         r = requests.get(
-            f"{SAAVN_SUMIT_BASE}/search/songs",
-            params={"query": query, "page": 0, "limit": limit},
-            headers=HEADERS,
-            timeout=10,
+            SAAVN_DIRECT_URL,
+            params={
+                "__call": "search.getResults",
+                "q": query,
+                "p": 1,
+                "n": limit,
+                "_format": "json",
+                "_marker": "0",
+                "ctx": "web6dot0",
+                "api_version": "4",
+                "cc": "in",
+            },
+            headers={**HEADERS, "Referer": "https://www.jiosaavn.com/"},
+            timeout=8,
         )
         if r.ok:
-            payload = r.json()
-            results = (payload.get("data") or {}).get("results") or []
-            for item in results:
-                t = normalize_sumit_song(item)
+            data = safe_json(r.text)
+            for item in (data.get("results") if isinstance(data, dict) else []) or []:
+                t = normalize_direct_song(item)
                 if t and t["video_id"] not in seen:
                     seen.add(t["video_id"])
                     tracks.append(t)
     except Exception:
         pass
 
-    if tracks:
-        return tracks
-
-    # 2. Fallback: direct jiosaavn.com/api.php
-    r = requests.get(
-        SAAVN_DIRECT_URL,
-        params={
-            "__call": "search.getResults",
-            "q": query,
-            "p": 1,
-            "n": limit,
-            "_format": "json",
-            "_marker": "0",
-            "ctx": "web6dot0",
-            "api_version": "4",
-            "cc": "in",
-        },
-        headers={**HEADERS, "Referer": "https://www.jiosaavn.com/"},
-        timeout=10,
-    )
-    r.raise_for_status()
-    data = safe_json(r.text)
-    for item in (data.get("results") if isinstance(data, dict) else []) or []:
-        t = normalize_direct_song(item)
-        if t and t["video_id"] not in seen:
-            seen.add(t["video_id"])
-            tracks.append(t)
     return tracks
 
 
@@ -228,43 +246,49 @@ def get_radio_songs(song_id: str, limit: int = 15) -> List[Dict[str, Any]]:
     tracks: List[Dict[str, Any]] = []
     seen = {song_id}
 
-    try:
-        r = requests.get(
-            f"{SAAVN_SUMIT_BASE}/songs/{song_id}/suggestions",
-            params={"limit": limit},
-            headers=HEADERS,
-            timeout=10,
-        )
-        if r.ok:
-            payload = r.json()
-            items = payload.get("data") if isinstance(payload, dict) else []
-            for item in items or []:
-                t = normalize_sumit_song(item)
-                if t and t["video_id"] not in seen:
-                    seen.add(t["video_id"])
-                    tracks.append(t)
-                    if len(tracks) >= limit:
-                        return tracks
-    except Exception:
-        pass
-
-    if not tracks:
+    for base in SAAVN_MIRRORS:
         try:
-            r = requests.get(f"{SAAVN_SUMIT_BASE}/songs/{song_id}", headers=HEADERS, timeout=10)
+            r = requests.get(
+                f"{base}/songs/{song_id}/suggestions",
+                params={"limit": limit},
+                headers=HEADERS,
+                timeout=8,
+            )
             if r.ok:
-                items = (r.json().get("data") or [])
+                payload = r.json()
+                items = payload.get("data") if isinstance(payload, dict) else []
+                for item in items or []:
+                    t = normalize_mirror_song(item)
+                    if t and t["video_id"] not in seen:
+                        seen.add(t["video_id"])
+                        tracks.append(t)
+                        if len(tracks) >= limit:
+                            return tracks
+                if tracks:
+                    return tracks
+        except Exception:
+            continue
+
+    # Fallback: fetch song artist and search similar songs
+    for base in SAAVN_MIRRORS:
+        try:
+            r = requests.get(f"{base}/songs/{song_id}", headers=HEADERS, timeout=8)
+            if r.ok:
+                items = r.json().get("data") or []
                 if items:
-                    base = normalize_sumit_song(items[0])
-                    if base and base.get("artists"):
-                        artist = base["artists"].split(",")[0].strip()
+                    base_track = normalize_mirror_song(items[0])
+                    if base_track and base_track.get("artists"):
+                        artist = base_track["artists"].split(",")[0].strip()
                         for t in search_songs(artist, limit=limit + 5):
                             if t["video_id"] not in seen:
                                 seen.add(t["video_id"])
                                 tracks.append(t)
                                 if len(tracks) >= limit:
-                                    break
+                                    return tracks
+                        if tracks:
+                            return tracks
         except Exception:
-            pass
+            continue
 
     return tracks
 
@@ -334,56 +358,19 @@ def api_song():
     song_id = (request.args.get("id") or request.args.get("video_id") or "").strip()
     if not song_id:
         return jsonify({"error": "Missing song id"}), 400
-    try:
-        r = requests.get(f"{SAAVN_SUMIT_BASE}/songs/{song_id}", headers=HEADERS, timeout=10)
-        if r.ok:
-            items = r.json().get("data") or []
-            if items:
-                track = normalize_sumit_song(items[0])
-                if track:
-                    return jsonify({"track": track})
-        return jsonify({"error": "Song not found"}), 404
-    except Exception as exc:
-        return jsonify({"error": f"Song lookup failed: {exc}"}), 502
-@app.route("/api/debug")
-def api_debug():
-    q = (request.args.get("q") or "kesariya").strip()
-    out = {"region": os.environ.get("VERCEL_REGION", "unknown")}
-    try:
-        r1 = requests.get(
-            f"{SAAVN_SUMIT_BASE}/search/songs",
-            params={"query": q, "page": 0, "limit": 2},
-            headers=HEADERS,
-            timeout=10,
-        )
-        out["sumit_status"] = r1.status_code
-        out["sumit_sample"] = r1.text[:400]
-    except Exception as e:
-        out["sumit_error"] = str(e)
+    for base in SAAVN_MIRRORS:
+        try:
+            r = requests.get(f"{base}/songs/{song_id}", headers=HEADERS, timeout=8)
+            if r.ok:
+                items = r.json().get("data") or []
+                if items:
+                    track = normalize_mirror_song(items[0])
+                    if track:
+                        return jsonify({"track": track})
+        except Exception:
+            continue
+    return jsonify({"error": "Song not found"}), 404
 
-    try:
-        r2 = requests.get(
-            SAAVN_DIRECT_URL,
-            params={
-                "__call": "search.getResults",
-                "q": q,
-                "p": 1,
-                "n": 2,
-                "_format": "json",
-                "_marker": "0",
-                "ctx": "web6dot0",
-                "api_version": "4",
-                "cc": "in",
-            },
-            headers={**HEADERS, "Referer": "https://www.jiosaavn.com/"},
-            timeout=10,
-        )
-        out["direct_status"] = r2.status_code
-        out["direct_sample"] = r2.text[:400]
-    except Exception as e:
-        out["direct_error"] = str(e)
-
-    return jsonify(out)
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
